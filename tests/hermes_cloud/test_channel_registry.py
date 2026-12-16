@@ -244,7 +244,8 @@ def test_probe_weixin_missing_account_id(tmp_path):
 
 
 def test_probe_weixin_reads_token_from_extra(monkeypatch, tmp_path):
-    import gateway.platforms.weixin as wx
+    from hermes_cloud.app.hermes_plugin_sync import import_plugin_module
+    wx = import_plugin_module("weixin", "adapter", tmp_path)
 
     async def _fake_get_config(session, *, base_url, token, user_id, context_token):
         assert token == "tok-from-extra"
@@ -265,7 +266,8 @@ def test_probe_weixin_reads_token_from_extra(monkeypatch, tmp_path):
 
 
 def _probe_weixin_with_getconfig_resp(monkeypatch, tmp_path, resp):
-    import gateway.platforms.weixin as wx
+    from hermes_cloud.app.hermes_plugin_sync import import_plugin_module
+    wx = import_plugin_module("weixin", "adapter", tmp_path)
 
     async def _fake_get_config(session, *, base_url, token, user_id, context_token):
         return resp

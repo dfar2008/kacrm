@@ -1,13 +1,12 @@
 """``/api/sessions`` — Charter §定律 4 single-source reads.
 
-The endpoint reads ``agent_sessions`` directly (the single source of
-truth in charter v2 §定律 4 — the legacy ``session_store`` /
-``agent_session_metrics`` join was retired). These tests pin:
+The inbox reads the caller's profile stores (Hermes v1.0 persistence, one postgres schema per profile, through
+``agent_store``). These tests pin:
 
 * Auth required.
 * Empty store → empty list.
-* Mocked ``agent_sessions`` rows surface in the response shape the
-  SPA expects (id/title/preview/source/message_count/updated_at).
+* Inbox rows surface in the response shape the SPA expects (id/title/preview/source/message_count/updated_at).
+* A session no profile of the caller holds is a 404 for rename/delete and empty for messages.
 """
 from __future__ import annotations
 
@@ -53,27 +52,22 @@ def test_sessions_empty_returns_empty_list(client):
 
 
 def test_sessions_surfaces_agent_session_rows(client):
-    """An ``agent_sessions`` row surfaces in the SPA response shape.
-
-    The query aliases columns to ``conversation_id`` / ``source`` /
-    ``started_at`` / ``last_active_at`` (the latter two already passed
-    through ``to_timestamp`` so the row carries datetimes)."""
-    sessions = [{
-        "conversation_id": "agent-sess-1",
-        "source": "api_server",
-        "raw_user_id": 1,
-        "message_count": 5,
-        "chat_name": None,
-        "thread_id": None,
-        "first_user_content": "hello there",
-        "last_content": "final reply",
-        "started_at":     dt.datetime(2026, 4, 25, 10, 0, tzinfo=dt.timezone.utc),
-        "last_active_at": dt.datetime(2026, 4, 25, 10, 30, tzinfo=dt.timezone.utc),
+    """An inbox row of the caller's profile store surfaces in the SPA response shape."""
+    rows = [{
+        "profile_id": "u1", "id": "agent-sess-1", "source": "api_server", "started_at": 1777111200.0,
+        "ended_at": None, "last_activity_at": None, "message_count": 5, "title": None, "archived": 0, "pinned": 0,
+        "thread_id": None, "first_user_content": "hello there", "last_content": "final reply",
+        "last_ts": 1777113000.0, "last_active_ts": 1777113000.0,
     }]
-    with _mock_db_session(session_rows=sessions):
+    client.app.state.profile_store = MagicMock(list_profiles=MagicMock(return_value=[MagicMock(id="u1")]))
+    with _mock_db_session(), \
+            patch("hermes_cloud.app.agent_store.profile_schemas", return_value={"u1": "kacrm_state_u1_x"}) as schemas, \
+            patch("hermes_cloud.app.agent_store.list_inbox", return_value=rows) as inbox:
         resp = client.get("/api/sessions",
                           headers={"Authorization": "Bearer test-key"})
     assert resp.status_code == 200
+    assert list(schemas.call_args.args[2]) == ["u1"]
+    assert inbox.call_args.args[1] == {"u1": "kacrm_state_u1_x"}
     data = resp.json()["data"]
     assert len(data) == 1
     row = data[0]
@@ -85,6 +79,28 @@ def test_sessions_surfaces_agent_session_rows(client):
     assert row["title"] == "hello there"
     assert row["preview"] == "final reply"
     assert row["updated_at"].startswith("2026-04-25T10:30")
+    assert row["profile_id"] == "u1"
+
+
+@pytest.mark.parametrize("method", ["patch", "delete"])
+def test_change_of_a_session_no_profile_of_the_caller_holds_is_404(client, method):
+    with _mock_db_session(), \
+            patch("hermes_cloud.app.agent_store.profile_schemas", return_value={"u1": "kacrm_state_u1_x"}), \
+            patch("hermes_cloud.app.agent_store.find_session_profile", return_value=None):
+        kwargs = {"json": {"title": "x"}} if method == "patch" else {}
+        resp = getattr(client, method)("/api/sessions/other-users-session",
+                                       headers={"Authorization": "Bearer test-key"}, **kwargs)
+    assert resp.status_code == 404
+
+
+def test_messages_of_a_session_no_profile_of_the_caller_holds_are_empty(client):
+    with _mock_db_session(), \
+            patch("hermes_cloud.app.agent_store.profile_schemas", return_value={}), \
+            patch("hermes_cloud.app.agent_store.find_session_profile", return_value=None):
+        resp = client.get("/api/sessions/other-users-session/messages",
+                          headers={"Authorization": "Bearer test-key"})
+    assert resp.status_code == 200
+    assert resp.json()["data"] == []
 
 
 def test_sessions_db_unavailable_returns_empty(client):

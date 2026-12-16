@@ -1,0 +1,256 @@
+diff --git a/persistence/sqlite/authority/subagents.py b/persistence/sqlite/authority/subagents.py
+index d22422a460..0450ab5864 100644
+--- a/persistence/sqlite/authority/subagents.py
++++ b/persistence/sqlite/authority/subagents.py
+@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
+ from typing import Any, Callable, Literal, Optional, TypeVar, cast
+ 
+ from hermes_cli.sqlite_safe_read import connect_tracked
++from persistence.sqlite._state import fileless
+ from persistence.sqlite._state.holders import read_only_db_uri
+ from persistence import DelegationId, JsonValue, SessionId
+ from persistence.authority.subagents import (
+@@ -41,6 +42,9 @@ logger = logging.getLogger("agent.subagents.spawn")
+ 
+ _COLUMNS = ("subagent_id, state, pinned, stop_cause, owner_pid, owner_started_at, record_json, created_at, updated_at, "
+             "expires_at")
++_PINNED_SQL = (f"SELECT {_COLUMNS} FROM resumable_subagents "
++               "WHERE pinned=1 AND state IN ('resumable','superseded','running','claimed') "
++               "AND (expires_at IS NULL OR expires_at > ?) ORDER BY updated_at DESC LIMIT ?")
+ # A written run record never carries the columns or the marks of a claim no run has started yet.
+ _RUN_ONLY = ("state", "stop_cause", "auto_claim", "auto_cancel")
+ _CANCEL_STATES = (SubagentState.SUPERSEDED, SubagentState.STOPPED)
+@@ -240,15 +244,19 @@ class SubagentLedgerVerbs:
+     def list_pinned_subagents(self, *, max_resumable: int, now: Optional[float] = None) -> tuple[SubagentRecord, ...]:
+         self._store.require_open()
+         db = self._store.store_path
++        direct = fileless.reader(db)  # KaCRM: a store kept outside a file is read through its holder
++        if direct is not None:
++            try:
++                with direct as conn:
++                    return _rows(conn, _PINNED_SQL, (_at(now), max(max_resumable, 0)))
++            except sqlite3.Error:
++                return ()
+         try:
+             conn = connect_tracked(read_only_db_uri(db), tracking_path=db, uri=True, timeout=2.0)
+         except sqlite3.Error:
+             return ()
+         try:
+-            return _rows(conn, f"SELECT {_COLUMNS} FROM resumable_subagents "
+-                               "WHERE pinned=1 AND state IN ('resumable','superseded','running','claimed') "
+-                               "AND (expires_at IS NULL OR expires_at > ?) ORDER BY updated_at DESC LIMIT ?",
+-                         (_at(now), max(max_resumable, 0)))
++            return _rows(conn, _PINNED_SQL, (_at(now), max(max_resumable, 0)))
+         except sqlite3.Error:
+             return ()  # no table yet: nothing pinned
+         finally:
+@@ -263,6 +271,14 @@ class SubagentLedgerVerbs:
+     def has_owed_subagents(self) -> bool:
+         self._store.require_open()
+         db = self._store.store_path
++        direct = fileless.reader(db)  # KaCRM: a store kept outside a file is read through its holder
++        if direct is not None:
++            try:
++                with direct as conn:
++                    return conn.execute(f"SELECT 1 FROM resumable_subagents WHERE state IN ('resumable','expired') "
++                                        f"AND {OWED_SQL} LIMIT 1").fetchone() is not None
++            except sqlite3.Error:
++                return True
+         if not db.exists():
+             return False
+         try:
+diff --git a/persistence/sqlite/conversation/_store/timeline.py b/persistence/sqlite/conversation/_store/timeline.py
+index 2b8ffa8c66..39b833b137 100644
+--- a/persistence/sqlite/conversation/_store/timeline.py
++++ b/persistence/sqlite/conversation/_store/timeline.py
+@@ -144,11 +144,13 @@ def _lineage_read(db, session_id, read):
+     snapshot). With a pooled reader every statement shares ONE read snapshot. Without one (the web routes'
+     read-only store) nothing can be pinned, since a nested read takes the store's lock again, so each read
+     is its own: the display list is still one transaction, and the jump page checks its own rows."""
+-    if len(_resume_lineage_ids(db, session_id)) < 2:
++    # KaCRM: a store whose SQL cannot call Python functions (postgres) reads one segment the lineage way too.
++    python_sql = getattr(db, "sql_python_functions", True)
++    if python_sql and len(_resume_lineage_ids(db, session_id)) < 2:
+         return None
+     with db.transcript_read_snapshot():
+-        lineage = _resume_lineage_ids(db, session_id)
+-        return (read(lineage),) if len(lineage) > 1 else None
++        lineage = _resume_lineage_ids(db, session_id) or [session_id]
++        return (read(lineage),) if len(lineage) > 1 or not python_sql else None
+ 
+ 
+ def _lineage_prompt_page(db, lineage, row_id, limit, tool_preview_chars=None, extra_whole_tool_names=frozenset()):
+diff --git a/persistence/sqlite/gateway/_hosted_store.py b/persistence/sqlite/gateway/_hosted_store.py
+index 424a855ed4..abfeb4a126 100644
+--- a/persistence/sqlite/gateway/_hosted_store.py
++++ b/persistence/sqlite/gateway/_hosted_store.py
+@@ -16,6 +16,7 @@ from typing import Callable, TypeVar
+ from hermes_constants import profile_layout_root
+ from persistence import PermanentStoreError, StoreContention
+ from persistence.gateway.hosted_rooms import HostedPlacement
++from persistence.sqlite._state import fileless
+ from session_rules.hosted_rooms import _JOURNAL_MODE_LOCK_RETRIES
+ from sqlite_support import open_db, read_only_db_uri
+ 
+@@ -47,7 +48,7 @@ def file_identity(path: Path) -> tuple[str, int, int] | None:
+     try:
+         info = path.stat()
+     except OSError:
+-        return None
++        return fileless.identity(path)  # KaCRM: a store kept outside a file names its own identity
+     return str(path.resolve()), info.st_dev, info.st_ino
+ 
+ 
+@@ -165,6 +166,11 @@ class HostedFiles:
+             self._prepare_profile()
+             with self._store.holder()._read_ctx_with_timeout(HOSTED_PATIENCE_S) as conn:
+                 return fn(conn)
++        path = self.path(placement)
++        direct = fileless.reader(path)  # KaCRM: a store kept outside a file is read through its holder
++        if direct is not None:
++            with direct as conn:
++                return fn(conn)
+         open_reader = _open_read_only_reader if self._store.read_only else _open_shared_reader
+-        with closing(open_reader(self.path(placement), self._steps)) as conn:
++        with closing(open_reader(path, self._steps)) as conn:
+             return fn(conn)
+diff --git a/persistence/sqlite/gateway/hosted_room_attachments.py b/persistence/sqlite/gateway/hosted_room_attachments.py
+index 49ba583035..ef6b663db3 100644
+--- a/persistence/sqlite/gateway/hosted_room_attachments.py
++++ b/persistence/sqlite/gateway/hosted_room_attachments.py
+@@ -40,7 +40,7 @@ from session_rules.hosted_rooms import clock
+ 
+ from .._backend import SQLiteStore, register_repository, translated
+ from ._hosted_rooms_common import table_columns, table_exists
+-from ._hosted_store import HostedFiles
++from ._hosted_store import HostedFiles, file_identity
+ 
+ __all__ = ["SQLiteHostedRoomAttachmentRepository", "retain_message_attachments"]
+ 
+@@ -417,22 +417,25 @@ class SQLiteHostedRoomAttachmentRepository:
+             except OSError:
+                 pass
+         with _STARTED_LOCK:
+-            if self._startup_key(placement, root) in _STARTED:
++            # KaCRM: a store without a database file (the postgres provider) has no file identity; never let
++            # every such store share the ``None`` key, or only the first one in a process is set up.
++            key = self._startup_key(placement, root)
++            if key is not None and key in _STARTED:
+                 return blob_root
+             self._files._hosted_write(placement, _initialize, immediate=True)
+             self._reconcile_room_events(placement, now)
+             self._prune(placement, now)
+-            _STARTED.add(self._startup_key(placement, root))
++            key = self._startup_key(placement, root)
++            if key is not None:
++                _STARTED.add(key)
+         return blob_root
+ 
+     def _startup_key(self, placement: HostedPlacement, root: Path) -> tuple[str, str, int, int] | None:
+         """Identity of the database FILE, so a recreated file is set up again."""
+-        db_path = self._files.path(placement)
+-        try:
+-            info = db_path.stat()
+-        except OSError:
++        identity = file_identity(self._files.path(placement))  # KaCRM: the hosted store's identity, fileless too
++        if identity is None:
+             return None
+-        return str(db_path.resolve()), str(root.resolve()), info.st_dev, info.st_ino
++        return identity[0], str(root.resolve()), identity[1], identity[2]
+ 
+     def _reconcile_room_events(self, placement: HostedPlacement, now: float) -> int:
+         """Recover only attachment commitments named by the durable event payload."""
+diff --git a/persistence/sqlite/gateway/hosted_rooms.py b/persistence/sqlite/gateway/hosted_rooms.py
+index e37b19e620..671dc57602 100644
+--- a/persistence/sqlite/gateway/hosted_rooms.py
++++ b/persistence/sqlite/gateway/hosted_rooms.py
+@@ -15,6 +15,7 @@ from typing import Any
+ from persistence import AuthorityRefusal, JsonValue, SessionId
+ from persistence.authority.vocabulary import OwnerRule
+ from persistence.conversation.sessions import TitleConflict, sanitize_title
++from persistence.sqlite._state import fileless
+ from persistence.gateway.hosted_rooms import (
+     AuthorityConflictError, AuthoritySupersededError, EventConflictError, EventCursorConflictError, HostedMemberGuard,
+     HostedOwnerClaim, HostedPlacement, HostedRoomError, HostedRoomRefusal, RoomConflictError, RoomHeldGrantsPendingError,
+@@ -287,6 +288,15 @@ def _adopt_legacy_room(
+ 
+ def _probe(path: Path, table: str, query: str, params: tuple[Any, ...], unavailable: str) -> bool:
+     """Non-blocking existence probe: short timeout, no schema creation or migration."""
++    direct = fileless.reader(path)  # KaCRM: a store kept outside a file is probed through its holder
++    if direct is not None:
++        try:
++            with direct as conn:
++                table_row = conn.execute(
++                    f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{table}' LIMIT 1").fetchone()
++                return table_row is not None and conn.execute(query, params).fetchone() is not None
++        except sqlite3.Error as exc:
++            raise RoomProbeUnavailableError(unavailable) from exc
+     if not path.is_file():
+         return False
+     try:
+diff --git a/persistence/sqlite/housekeeping/maintenance.py b/persistence/sqlite/housekeeping/maintenance.py
+index 8bc3552957..b5db67eddd 100644
+--- a/persistence/sqlite/housekeeping/maintenance.py
++++ b/persistence/sqlite/housekeeping/maintenance.py
+@@ -329,6 +329,7 @@ def _inside_tree(worktree_path: str):
+ 
+     def inside(cwd) -> int:
+         return int(bool(cwd) and any(key(cwd) == r or key(cwd).startswith(r + "/") for r in roots))
++    inside.roots = frozenset(roots)  # KaCRM: a store without Python SQL functions (postgres) matches these in SQL
+     return inside
+ 
+ 
+diff --git a/persistence/sqlite/services.py b/persistence/sqlite/services.py
+index f7c42f590f..30a9109d11 100644
+--- a/persistence/sqlite/services.py
++++ b/persistence/sqlite/services.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ from contextlib import closing
+ from pathlib import Path
+ 
++from persistence.sqlite._state import fileless
+ from persistence.sqlite._state.health import STORAGE_CORRUPT, note_storage_error, storage_state
+ 
+ from persistence import StorageProbe, StorageState
+@@ -23,6 +24,14 @@ def probe_state_db(path: Path) -> StorageProbe:
+ 
+     The schema read only catches an unreadable header or schema; damage deeper in the file surfaces when a reader
+     or writer touches it, and those publish into the latch."""
++    direct = fileless.reader(path)  # KaCRM: a store kept outside a file is probed through its holder
++    if direct is not None:
++        try:
++            with direct as conn:
++                conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
++            return StorageProbe(status="ok", detail=None)
++        except Exception as exc:  # health: allow BLE001 -- any probe failure is reported, never raised
++            return StorageProbe(status="degraded", detail=type(exc).__name__)
+     if not path.exists():
+         return StorageProbe(status="ok", detail="not initialized")
+     if storage_state(path) == STORAGE_CORRUPT:
+diff --git a/persistence_assembly.py b/persistence_assembly.py
+index b4d27648b9..1d59549111 100644
+--- a/persistence_assembly.py
++++ b/persistence_assembly.py
+@@ -45,7 +45,9 @@ __all__ = [
+     "transcript_write_patience_s",
+ ]
+ 
+-_KNOWN_PROVIDERS = ("sqlite",)
++# KaCRM: ``postgres`` keeps every profile's state store in the CRM's PostgreSQL database
++# (hermes_cloud.app.persistence_pg; hermes-patches/40-state-store-postgres).
++_KNOWN_PROVIDERS = ("sqlite", "postgres")
+ 
+ 
+ def store_schema_version() -> int | None:
+@@ -208,6 +210,11 @@ def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = Fa
+ 
+         return SQLiteBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift,
+                              record_init_error=record_init_error)
++    if provider == "postgres":
++        from hermes_cloud.app.persistence_pg.backend import PgBackend
++
++        return PgBackend(stores, read_only=read_only, read_patience_s=read_patience_s, check_drift=check_drift,
++                         record_init_error=record_init_error)
+     raise ValueError(f"unknown persistence provider {provider!r}")
+ 
+ 

@@ -31,6 +31,8 @@ from typing import Callable, Optional
 import httpx
 import yaml
 
+from hermes_cloud.app import hermes_plugin_sync
+
 logger = logging.getLogger(__name__)
 
 _HEALTH_POLL_INTERVAL = 0.5   # seconds between health-check polls
@@ -222,6 +224,61 @@ _LEGACY_TOP_LEVEL_CHANNEL_KEYS = (
     "FEISHU_HOME_CHANNEL_NAME", "FEISHU_HOME_CHANNEL_THREAD_ID",
     "WEIXIN_TOKEN", "WEIXIN_ACCOUNT_ID", "WEIXIN_BASE_URL", "WEIXIN_CDN_BASE_URL",
 )
+
+
+def _ensure_channel_plugins(home: Path, config: dict) -> dict:
+    """Install KaCRM's pinned channel plugins into ``home`` and enable them in ``config``.
+
+    Hermes v1.0 ships Feishu / Weixin / DingTalk / WeCom as plugins, not core
+    (see ``hermes_cloud/app/hermes_plugin_sync.py``). A failed install is
+    logged and the profile still launches: its other channels and the chatbox
+    keep working, and the error names the plugin to fix.
+    """
+    try:
+        written = hermes_plugin_sync.sync_channel_plugins(home)
+        if written:
+            logger.info("channel plugins installed into %s: %s", home, ", ".join(written))
+    except Exception:
+        logger.exception("channel plugin install failed for %s", home)
+    try:
+        return hermes_plugin_sync.seed_plugin_config(config)
+    except Exception:
+        logger.exception("channel plugin config seed failed for %s", home)
+        return config
+
+
+def _ensure_agent_state_config(config: dict) -> dict:
+    """Point the profile's agent store at KaCRM's database and seed its retention.
+
+    ``persistence.provider`` is the cloud's to decide (``KACRM_AGENT_STATE_PROVIDER``: ``postgres`` by default,
+    ``sqlite`` to roll back to per-profile ``state.db`` files); the DSN comes from the environment the gateway
+    inherits (``CRM_DATABASE_URL``). Retention runs inside each gateway (Hermes' own auto-prune of ended
+    sessions, per served profile): ``HERMES_AGENT_MESSAGES_RETENTION_DAYS`` sets ``sessions.retention_days``
+    (0 or less turns the prune off); unset, a profile without its own setting gets 90 days."""
+    provider = (os.environ.get("KACRM_AGENT_STATE_PROVIDER") or "postgres").strip().lower() or "postgres"
+    persistence = config.get("persistence")
+    if not isinstance(persistence, dict):
+        persistence = {}
+    persistence["provider"] = provider
+    config["persistence"] = persistence
+
+    sessions = config.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    raw_days = (os.environ.get("HERMES_AGENT_MESSAGES_RETENTION_DAYS") or "").strip()
+    try:
+        days = int(raw_days) if raw_days else None
+    except ValueError:
+        days = None
+    if days is not None:
+        sessions["auto_prune"] = days > 0
+        if days > 0:
+            sessions["retention_days"] = days
+    else:
+        sessions.setdefault("auto_prune", True)
+        sessions.setdefault("retention_days", 90)
+    config["sessions"] = sessions
+    return config
 
 
 def _scrub_legacy_channel_residue(cfg: dict) -> tuple[bool, dict]:
@@ -1227,6 +1284,8 @@ class ProfileManager:
         )
 
         existing = _apply_user_char_limit(existing)
+        existing = _ensure_channel_plugins(profile_dir, existing)
+        existing = _ensure_agent_state_config(existing)
 
         # Legacy-config migration: older hermes_cloud writes stored the model
         # under ``model: { model: xxx }`` without a ``default`` key. The hermes
@@ -1488,14 +1547,11 @@ class ProfileManager:
         else:
             env.pop("HERMES_CLOUD_INTERACTION_LOG_URL", None)
 
-        # Charter §九 — PgSessionDB dispatch (hermes-patches/10).
-        # Hermes' SessionDB is sqlite-only upstream; with this env var
-        # the in-process import gets PgSessionDB instead so the agent
-        # loop's session storage lives in the same PG cluster as
-        # interactions / CRM (single-DB compliance). The PG implementation
-        # is at hermes_cloud.app.agent_session_pg and uses cloud's
-        # HERMES_CRM_DATABASE_URL pool, so we forward that too.
-        env["HERMES_USE_CLOUD_DB"] = "1"
+        # Charter §九 — single-DB agent state. The profile config's
+        # ``persistence.provider: postgres`` (``_ensure_agent_state_config``)
+        # makes Hermes keep the profile's store in a schema of the CRM's
+        # database (hermes_cloud.app.persistence_pg, hermes-patches/40), so
+        # the subprocess must import hermes_cloud and see the CRM DSN.
         # Make hermes_cloud importable from the subprocess.
         cloud_pkg_root = str(
             Path(__file__).resolve().parents[2]  # hermes-cloud repo root
@@ -1506,9 +1562,8 @@ class ProfileManager:
                 f"{cloud_pkg_root}:{existing_pp}" if existing_pp
                 else cloud_pkg_root
             )
-        # Forward the CRM DSN so the subprocess's PgSessionDB pool
-        # connects to the same PG. Either name works for the cloud's
-        # crm.db._resolve_dsn.
+        # Forward the CRM DSN: the postgres agent store and the CRM pool
+        # (crm.db._resolve_dsn) both accept either name.
         for var in ("HERMES_CRM_DATABASE_URL", "CRM_DATABASE_URL"):
             v = os.environ.get(var)
             if v:
@@ -1775,8 +1830,26 @@ class ProfileManager:
         api_server["extra"] = extra
         platforms["api_server"] = api_server
         existing["platforms"] = platforms
+        existing = _ensure_channel_plugins(root, existing)
+        existing = _ensure_agent_state_config(existing)
 
         config_file.write_text(yaml.dump(existing, default_flow_style=False))
+
+        # The mux gateway discovers plugins in each served profile's own
+        # scope, so every named profile needs the plugins and the enables too.
+        profiles_root = root / "profiles"
+        if profiles_root.is_dir():
+            for profile_dir in sorted(p for p in profiles_root.iterdir() if p.is_dir()):
+                profile_config = profile_dir / "config.yaml"
+                cfg: dict = {}
+                if profile_config.exists():
+                    try:
+                        cfg = yaml.safe_load(profile_config.read_text()) or {}
+                    except Exception:
+                        logger.warning("skip plugin seed for %s: unreadable config.yaml", profile_dir.name)
+                        continue
+                cfg = _ensure_agent_state_config(_ensure_channel_plugins(profile_dir, cfg))
+                profile_config.write_text(yaml.dump(cfg, default_flow_style=False))
 
     @staticmethod
     def _upsert_env_var(env_path: Path, key: str, value: str) -> None:
@@ -2013,8 +2086,7 @@ class ProfileManager:
         else:
             env.pop("HERMES_CLOUD_INTERACTION_LOG_URL", None)
 
-        # Single-DB (PgSessionDB) dispatch — same as per-profile.
-        env["HERMES_USE_CLOUD_DB"] = "1"
+        # Single-DB agent state (persistence.provider: postgres) — same as per-profile.
         cloud_pkg_root = str(Path(__file__).resolve().parents[2])
         existing_pp = env.get("PYTHONPATH", "")
         if cloud_pkg_root not in existing_pp.split(":"):

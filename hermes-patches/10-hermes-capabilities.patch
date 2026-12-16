@@ -3614,7 +3614,7 @@ index 0000000000..0ed1b163a9
 +]
 diff --git a/agent/tool_executor_cloud.py b/agent/tool_executor_cloud.py
 new file mode 100644
-index 0000000000..1b13671d2b
+index 0000000000..143e0c6125
 --- /dev/null
 +++ b/agent/tool_executor_cloud.py
 @@ -0,0 +1,115 @@
@@ -29623,13 +29623,16 @@ index 0000000000..f59737e27e
 +- Final owned Python AST parse and git diff --check passed.
 diff --git a/gateway/platforms/api_server_cloud.py b/gateway/platforms/api_server_cloud.py
 new file mode 100644
-index 0000000000..9e1fd19635
+index 0000000000..8030db657c
 --- /dev/null
 +++ b/gateway/platforms/api_server_cloud.py
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,387 @@
 +"""Cloud request metadata carried through the API worker context."""
 +
 +from typing import Any, Dict, List, Optional
++import contextlib
++import contextvars
++import json
 +import logging
 +
 +try:
@@ -29896,53 +29899,95 @@ index 0000000000..9e1fd19635
 +        )
 +
 +
++# KaCRM request context: headers the cloud sets on every API request. In v1.0.4 an API turn executes in
++# the session authority's drain task, not the request handler, so ContextVars bound by the handler never
++# reach the agent. The raw header values are therefore captured at admission (``current_request_context``
++# → the admission's ``kacrm_request_context`` setting) and re-bound around the drain's execution
++# (``admitted_request_context``). The surface ACL and scope are enforcement inputs: losing them would
++# run tools unrestricted.
++KACRM_CONTEXT_HEADERS = (
++    "X-Hermes-Origin-Channel", "X-Hermes-Origin-External-User-Id", "X-Hermes-Cloud-User-Id",
++    "X-Hermes-Surface-ACL", "X-Hermes-Scope",
++)
++_REQUEST_CONTEXT: "contextvars.ContextVar[Optional[Dict[str, str]]]" = contextvars.ContextVar(
++    "kacrm_request_context", default=None)
++
++
++def request_context_headers(request) -> Dict[str, str]:
++    """The KaCRM context headers present on *request* (stripped, non-empty)."""
++    headers: Dict[str, str] = {}
++    for name in KACRM_CONTEXT_HEADERS:
++        try:
++            value = (request.headers.get(name, "") or "").strip()
++        except Exception:
++            value = ""
++        if value:
++            headers[name] = value
++    return headers
++
++
++def current_request_context() -> Optional[Dict[str, str]]:
++    """The context headers the current request bound (``None`` outside a cloud request)."""
++    return _REQUEST_CONTEXT.get()
++
++
++def _json_dict(raw: Optional[str]) -> Optional[Dict[str, Any]]:
++    if not raw:
++        return None
++    try:
++        value = json.loads(raw)
++    except (ValueError, TypeError):
++        return None  # malformed: same back-compat path as a missing header
++    return value if isinstance(value, dict) else None
++
++
++def _bind_context_headers(headers: Optional[Dict[str, str]]) -> List:
++    """Bind the context ContextVars from *headers*; returns ``(reset, token)`` pairs. Every var is bound
++    (to ``None`` when its header is absent) so one turn never inherits another's ACL or scope."""
++    headers = headers or {}
++    resets: List = []
++    # Bug C fix (2026-05-04): the originating channel tags ``origin.channel`` on every gateway action, so
++    # approval prompts route back to the source channel (Charter §1 渠道闭环).
++    try:
++        from hermes_cloud.app.bridge import origin_context as _origin_ctx
++        origin = None
++        if headers.get("X-Hermes-Origin-Channel"):
++            origin = {"channel": headers["X-Hermes-Origin-Channel"]}
++            if headers.get("X-Hermes-Origin-External-User-Id"):
++                origin["external_user_id"] = headers["X-Hermes-Origin-External-User-Id"]
++        resets.append((_origin_ctx.reset, _origin_ctx.bind(origin)))
++    except Exception:
++        logger.debug("origin context bind failed", exc_info=True)
++    # Charter v2 §定律 4: the cloud's authenticated user stamps agent_sessions.user_id.
++    try:
++        from gateway.session_context import _SESSION_USER_ID
++        if headers.get("X-Hermes-Cloud-User-Id"):
++            resets.append((_SESSION_USER_ID.reset, _SESSION_USER_ID.set(headers["X-Hermes-Cloud-User-Id"])))
++    except Exception:
++        logger.debug("cloud user id bind failed", exc_info=True)
++    # Phase 4 patch 27 / Phase 5.1 patch 30: surface ACL + data scope, enforced at tool dispatch and the
++    # CRM SQL layer; the LLM never sees them. Missing or malformed = no ACL / caller-only scope.
++    try:
++        from tools.surface_acl import bind_surface_acl, reset_surface_acl
++        resets.append((reset_surface_acl, bind_surface_acl(_json_dict(headers.get("X-Hermes-Surface-ACL")))))
++    except Exception:
++        logger.debug("surface ACL bind failed", exc_info=True)
++    try:
++        from tools.scope import bind_surface_scope, reset_surface_scope
++        resets.append((reset_surface_scope, bind_surface_scope(_json_dict(headers.get("X-Hermes-Scope")))))
++    except Exception:
++        logger.debug("surface scope bind failed", exc_info=True)
++    return resets
++
++
 +def bind_request_context(request, session_id):
-+
-+    # Bug C fix (2026-05-04) — propagate the originating channel
-+    # from the cloud's inbound adapter (feishu_bridge / wechat
-+    # touchpoint / etc.) into hermes' contextvar so any gateway
-+    # action the agent emits gets ``origin.channel`` correctly
-+    # tagged. Without this, every channel's gateway_actions row
-+    # showed ``origin.channel = "webui"`` (the default), breaking
-+    # Charter §1 渠道闭环 routing of approval prompts back to the
-+    # source channel.
-+    try:
-+        _x_origin_ch = (request.headers.get(
-+            "X-Hermes-Origin-Channel", "",
-+        ) or "").strip()
-+        if _x_origin_ch:
-+            from hermes_cloud.app.bridge import origin_context as _origin_ctx
-+            _origin_payload = {"channel": _x_origin_ch}
-+            _ext_uid = (request.headers.get(
-+                "X-Hermes-Origin-External-User-Id", "",
-+            ) or "").strip()
-+            if _ext_uid:
-+                _origin_payload["external_user_id"] = _ext_uid
-+            _origin_ctx.bind(_origin_payload)
-+    except Exception:
-+        pass  # never block request on origin tagging
-+
-+    # Charter v2 §定律 4 — cloud passes its authenticated user_id
-+    # via X-Hermes-Cloud-User-Id so agent_sessions.user_id can be
-+    # stamped correctly for chatbox / copilot / decisions /
-+    # dashboards / TUI (all of which look like 'api_server'
-+    # source). Without this, user_id stays NULL and the inbox
-+    # can't attribute the session.
-+    try:
-+        _x_cloud_uid = (request.headers.get(
-+            "X-Hermes-Cloud-User-Id", "",
-+        ) or "").strip()
-+        if _x_cloud_uid:
-+            from gateway.session_context import _SESSION_USER_ID
-+            _SESSION_USER_ID.set(_x_cloud_uid)
-+    except Exception:
-+        pass
-+
-+    # Cloud attachment-association support — expose the conversation id
-+    # (X-Hermes-Session-Id) via HERMES_SESSION_ID so emit_business_write
-+    # (cloud bridge, runs in this hermes process) can associate files
-+    # uploaded in this conversation to records the agent creates this
-+    # turn. Harmless for non-cloud callers (session_id is always set).
++    """Bind the cloud request context for this request's task (the non-authority path) and remember it
++    for the admission (the authority path)."""
++    headers = request_context_headers(request)
++    _REQUEST_CONTEXT.set(headers or None)
++    _bind_context_headers(headers)
++    # Cloud attachment association: HERMES_SESSION_ID lets emit_business_write link files uploaded in this
++    # conversation to records the agent creates this turn.
 +    try:
 +        from gateway.session_context import set_current_session_id
 +        if session_id:
@@ -29950,58 +29995,28 @@ index 0000000000..9e1fd19635
 +    except Exception:
 +        pass
 +
-+    # Phase 4 patch 27 — surface ACL parsing.
-+    # ``X-Hermes-Surface-ACL`` carries a compact JSON describing
-+    # which tools the calling surface (SPA Copilot / 飞书 / iLink /
-+    # auto_drive) is allowed to use this request. We bind it to a
-+    # ContextVar; ``run_agent.AIAgent._invoke_tool`` enforces it
-+    # before any tool dispatch. The LLM cannot see the ACL — it
-+    # lives purely at the dispatch layer to defeat prompt-injection.
-+    # Missing header = no enforcement (back-compat). Malformed JSON
-+    # falls through to the same back-compat path so a typo doesn't
-+    # break a request; surfaces should fix the value upstream.
-+    try:
-+        _x_surface_acl = (request.headers.get(
-+            "X-Hermes-Surface-ACL", "",
-+        ) or "").strip()
-+        if _x_surface_acl:
-+            import json as _json_acl
-+            from tools.surface_acl import bind_surface_acl
-+            try:
-+                _acl_payload = _json_acl.loads(_x_surface_acl)
-+                if isinstance(_acl_payload, dict):
-+                    bind_surface_acl(_acl_payload)
-+            except (ValueError, TypeError):
-+                pass
-+    except Exception:
-+        pass  # never block request on ACL parsing
 +
-+    # Phase 5.1 patch 30 — surface scope parsing.
-+    # ``X-Hermes-Scope`` carries {"kind":"team"|"org","user_ids":[...]}
-+    # so CRM tools can apply WHERE owner_by = ANY(...) at the SQL
-+    # layer. Same ContextVar pattern as surface_acl above.
-+    # Missing header / malformed JSON / list shape error → fall
-+    # back to caller-only ('self') view (fail-closed but
-+    # back-compat for non-team-scope clients).
++@contextlib.contextmanager
++def admitted_request_context(headers: Optional[Dict[str, str]], source=None):
++    """Re-bind an admitted API turn's captured context around its execution in the drain."""
++    resets = _bind_context_headers(headers)
++    uid = (headers or {}).get("X-Hermes-Cloud-User-Id")
++    if uid and source is not None and not getattr(source, "user_id", None):
++        try:
++            source.user_id = uid  # the turn's session vars come from its source
++        except Exception:
++            pass
 +    try:
-+        _x_surface_scope = (request.headers.get(
-+            "X-Hermes-Scope", "",
-+        ) or "").strip()
-+        if _x_surface_scope:
-+            import json as _json_scope
-+            from tools.scope import bind_surface_scope
++        yield
++    finally:
++        for reset, token in reversed(resets):
 +            try:
-+                _scope_payload = _json_scope.loads(_x_surface_scope)
-+                if isinstance(_scope_payload, dict):
-+                    bind_surface_scope(_scope_payload)
-+            except (ValueError, TypeError):
++                reset(token)
++            except Exception:
 +                pass
-+    except Exception:
-+        pass  # never block request on scope parsing
-+
 diff --git a/hermes_cli/kacrm_tips.py b/hermes_cli/kacrm_tips.py
 new file mode 100644
-index 0000000000..cbb69b1f87
+index 0000000000..d379edd530
 --- /dev/null
 +++ b/hermes_cli/kacrm_tips.py
 @@ -0,0 +1,139 @@
@@ -31970,6 +31985,39 @@ index 0000000000..fb7a391d3b
 +
 +
 +__all__ = ["upsert_memory", "search_memories", "delete_memory", "UpsertResult"]
+diff --git a/persistence/sqlite/_state/fileless.py b/persistence/sqlite/_state/fileless.py
+new file mode 100644
+index 0000000000..cc78cbc1ce
+--- /dev/null
++++ b/persistence/sqlite/_state/fileless.py
+@@ -0,0 +1,27 @@
++"""KaCRM: hooks for a backend that keeps the store outside a database file (the postgres provider).
++
++The SQLite repositories key a few things on the file itself: per-process "set up once" caches use its
++``(st_dev, st_ino)``, and cheap probes open it directly instead of going through the store holder. A fileless
++backend installs ``IDENTITY`` and ``READER`` so those sites ask it instead; with nothing installed every site keeps
++its file behaviour.
++"""
++
++from __future__ import annotations
++
++from contextlib import AbstractContextManager
++from pathlib import Path
++from typing import Any, Callable, Optional
++
++# ``IDENTITY(path)`` -> a stable identity for the store at *path* (``(path, 0, instance)``), or None.
++IDENTITY: Optional[Callable[[Path], Optional[tuple[str, int, int]]]] = None
++# ``READER(path)`` -> a context manager yielding a read connection on the store at *path*, or None.
++READER: Optional[Callable[[Path], Optional[AbstractContextManager[Any]]]] = None
++
++
++def identity(path: Path) -> Optional[tuple[str, int, int]]:
++    return IDENTITY(path) if IDENTITY is not None else None
++
++
++def reader(path: Path) -> Optional[AbstractContextManager[Any]]:
++    """A read connection on the fileless store at *path*; None when the store is a file (or none is installed)."""
++    return READER(path) if READER is not None else None
 diff --git a/plugins/cloud-approval/__init__.py b/plugins/cloud-approval/__init__.py
 new file mode 100644
 index 0000000000..0d51bd4e9e
@@ -32170,7 +32218,7 @@ index 0000000000..7e40c765ff
 +    ctx.register_web_search_provider(AnthropicWebSearchProvider())
 diff --git a/plugins/web/anthropic/plugin.yaml b/plugins/web/anthropic/plugin.yaml
 new file mode 100644
-index 0000000000..54b973ba33
+index 0000000000..7570ef0f3d
 --- /dev/null
 +++ b/plugins/web/anthropic/plugin.yaml
 @@ -0,0 +1,6 @@
@@ -32270,7 +32318,7 @@ index 0000000000..198a826cbf
 +    ctx.register_web_search_provider(BaiduWebSearchProvider())
 diff --git a/plugins/web/baidu/plugin.yaml b/plugins/web/baidu/plugin.yaml
 new file mode 100644
-index 0000000000..04661a0db3
+index 0000000000..e4f2ea05cd
 --- /dev/null
 +++ b/plugins/web/baidu/plugin.yaml
 @@ -0,0 +1,7 @@
@@ -32440,7 +32488,7 @@ index 0000000000..c641b02390
 +    ctx.register_web_search_provider(GLMWebSearchProvider())
 diff --git a/plugins/web/glm/plugin.yaml b/plugins/web/glm/plugin.yaml
 new file mode 100644
-index 0000000000..018d7f4bd6
+index 0000000000..42cdb9daed
 --- /dev/null
 +++ b/plugins/web/glm/plugin.yaml
 @@ -0,0 +1,6 @@
@@ -32536,7 +32584,7 @@ index 0000000000..f112517793
 +    ctx.register_web_search_provider(KimiWebSearchProvider())
 diff --git a/plugins/web/kimi/plugin.yaml b/plugins/web/kimi/plugin.yaml
 new file mode 100644
-index 0000000000..a2d7f25c47
+index 0000000000..3e9bd268fa
 --- /dev/null
 +++ b/plugins/web/kimi/plugin.yaml
 @@ -0,0 +1,6 @@
@@ -32655,7 +32703,7 @@ index 0000000000..7a560bddd8
 +    ctx.register_web_search_provider(MiniMaxCLIWebSearchProvider())
 diff --git a/plugins/web/minimax/plugin.yaml b/plugins/web/minimax/plugin.yaml
 new file mode 100644
-index 0000000000..00871906cb
+index 0000000000..abcc1b9c59
 --- /dev/null
 +++ b/plugins/web/minimax/plugin.yaml
 @@ -0,0 +1,7 @@
@@ -32808,7 +32856,7 @@ index 0000000000..62a1167b24
 +    ctx.register_web_search_provider(OpenAIWebSearchProvider())
 diff --git a/plugins/web/openai/plugin.yaml b/plugins/web/openai/plugin.yaml
 new file mode 100644
-index 0000000000..6ec1d5fb8f
+index 0000000000..d4f01ae596
 --- /dev/null
 +++ b/plugins/web/openai/plugin.yaml
 @@ -0,0 +1,6 @@
@@ -32904,7 +32952,7 @@ index 0000000000..0f83da9bd0
 +    ctx.register_web_search_provider(QwenWebSearchProvider())
 diff --git a/plugins/web/qwen/plugin.yaml b/plugins/web/qwen/plugin.yaml
 new file mode 100644
-index 0000000000..98da144a20
+index 0000000000..b1ce7c1fd8
 --- /dev/null
 +++ b/plugins/web/qwen/plugin.yaml
 @@ -0,0 +1,6 @@
@@ -33399,7 +33447,7 @@ index 0000000000..eee45a789d
 +`decisions-daily-push` 每日 22:00 UTC 凌晨主动推 briefing。
 diff --git a/skills/crm-coach/SKILL.md b/skills/crm-coach/SKILL.md
 new file mode 100644
-index 0000000000..4b521a006b
+index 0000000000..123caf3c85
 --- /dev/null
 +++ b/skills/crm-coach/SKILL.md
 @@ -0,0 +1,255 @@
@@ -33660,7 +33708,7 @@ index 0000000000..4b521a006b
 +这套语气规则跟用户跟客户对话的话术画像(USER.md)**是两个不同维度**,不会污染画像层;agent 只在 hint 输出对话(销售跟自己对话)里用。
 diff --git a/skills/crm-coach/references/crm-db-access.md b/skills/crm-coach/references/crm-db-access.md
 new file mode 100644
-index 0000000000..c0d5c4d30d
+index 0000000000..c8136cb39d
 --- /dev/null
 +++ b/skills/crm-coach/references/crm-db-access.md
 @@ -0,0 +1,77 @@
@@ -38534,7 +38582,7 @@ index 0000000000..5b0defd160
 +仅输出 4 段内容，不要前后解释、不要 markdown 章节标题。"""
 diff --git a/skills/kacrm-guide/SKILL.md b/skills/kacrm-guide/SKILL.md
 new file mode 100644
-index 0000000000..9bb7b1b1c2
+index 0000000000..501513a3ef
 --- /dev/null
 +++ b/skills/kacrm-guide/SKILL.md
 @@ -0,0 +1,179 @@
@@ -39686,7 +39734,7 @@ index 0000000000..4a50bfd40b
 +    assert agent._prefix_probe_state in {"first", "stable", "changed", "?"}
 diff --git a/tests/agent/test_skill_index_budget.py b/tests/agent/test_skill_index_budget.py
 new file mode 100644
-index 0000000000..8126aaeb41
+index 0000000000..93a9d4f86c
 --- /dev/null
 +++ b/tests/agent/test_skill_index_budget.py
 @@ -0,0 +1,90 @@
@@ -39780,6 +39828,135 @@ index 0000000000..8126aaeb41
 +    b = pb.build_skills_system_prompt()
 +    # Byte-stable across rebuilds — prefix-cache hygiene depends on it.
 +    assert a == b
+diff --git a/tests/contracts/_postgres_backend.py b/tests/contracts/_postgres_backend.py
+new file mode 100644
+index 0000000000..7488055240
+--- /dev/null
++++ b/tests/contracts/_postgres_backend.py
+@@ -0,0 +1,123 @@
++"""The KaCRM postgres backend of the contract suites, registered as ``postgres`` when KaCRM's
++``hermes_cloud.app.persistence_pg`` is importable and ``KACRM_STATE_TEST_DATABASE_URL`` names a scratch
++database (every factory call creates its profile schemas there and drops them afterwards)."""
++
++from __future__ import annotations
++
++import importlib.util
++import os
++import tempfile
++from contextlib import contextmanager
++from functools import partial
++from pathlib import Path
++from typing import Any, Callable, Iterator, Mapping, Sequence
++
++from persistence import ProfileScope
++
++
++def _available() -> bool:
++    if not os.environ.get("KACRM_STATE_TEST_DATABASE_URL"):
++        return False
++    try:
++        return importlib.util.find_spec("hermes_cloud.app.persistence_pg") is not None
++    except ImportError:
++        return False
++
++
++def _backend_class() -> Any:
++    from hermes_cloud.app.persistence_pg import registry
++    from hermes_cloud.app.persistence_pg.backend import PgBackend
++    from tests.contracts._sqlite_seams import _SessionRows, _attach_seams, _begin_epoch, _contract_place
++
++    class ContractPgBackend(PgBackend):
++        """The postgres backend as the contract suites drive it: every profile they name is served, and every handle carries the SQLite seams (they write through the holder)."""
++
++        def __init__(self, stores: Mapping[str, Path], *, root: Path, dsn: str) -> None:
++            super().__init__(stores, dsn=dsn)
++            self.root = root
++
++        def open(self, scope: ProfileScope):
++            if scope.hermes_home_key not in self._stores:
++                home = self.root / _contract_place(scope)
++                home.mkdir(parents=True, exist_ok=True)
++                with self._lock:
++                    self._stores.setdefault(scope.hermes_home_key, home / "state.db")
++            return _attach_seams(super().open(scope))
++
++        def session_db(self, scope: ProfileScope):
++            return self.open(scope).holder()
++
++        def scope_store(self, scope: ProfileScope) -> dict[str, Any]:
++            return {"sessions": _SessionRows(self.open(scope))}
++
++        def begin_epoch(self, scope: ProfileScope, instance_id: str) -> int:
++            return int(self.open(scope).holder()._execute_write(partial(_begin_epoch, instance_id=instance_id)))
++
++        def close_store_under(self, scope: ProfileScope) -> None:
++            from persistence_assembly import close_stores_under
++
++            home = self._stores[scope.hermes_home_key].parent
++            close_stores_under(home)
++            registry.close_all_under(home)
++
++        def replace_store(self, scope: ProfileScope) -> None:
++            import pytest
++
++            pytest.skip("a postgres store has no file to replace")
++
++        def schemas(self) -> list[str]:
++            return [self.schema_for(key) for key in self._stores]
++
++        def schema_for(self, key: str) -> str:
++            # Every factory call is a store of its own (the contract homes are the same for each).
++            from hermes_cloud.app.persistence_pg.schema import schema_name_for
++
++            return schema_name_for(f"{self.root}|{key}", self._stores[key].parent.name)
++
++        # The multiprocess re-proofs re-assemble the parent's backend in each child by import.
++        xp_factory = "tests.contracts._postgres_backend:xp_backend"
++
++    return ContractPgBackend
++
++
++def xp_backend(root: str) -> Any:
++    """A child process's assembly over the parent's root (the multiprocess contract re-proofs)."""
++    return _backend_class()({}, root=Path(root), dsn=os.environ["KACRM_STATE_TEST_DATABASE_URL"])
++
++
++@contextmanager
++def _open_postgres_backend(scopes: Sequence[ProfileScope]) -> Iterator[Any]:
++    import psycopg
++    from hermes_constants import get_hermes_home
++    from hermes_cloud.app.persistence_pg import registry
++
++    dsn = os.environ["KACRM_STATE_TEST_DATABASE_URL"]
++    root = Path(tempfile.mkdtemp(prefix="pg-backend-", dir=get_hermes_home()))
++    stores = {}
++    for scope in scopes:
++        home = root / "profiles" / scope.name
++        home.mkdir(parents=True, exist_ok=True)
++        stores[scope.hermes_home_key] = home / "state.db"
++    previous = os.environ.get("HERMES_HOME")
++    os.environ["HERMES_HOME"] = str(root)
++    backend = _backend_class()(stores, root=root, dsn=dsn)
++    try:
++        yield backend
++    finally:
++        schemas = backend.schemas()
++        backend.close()
++        registry.close_all()
++        with psycopg.connect(dsn, autocommit=True) as conn:
++            for schema in schemas:
++                conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
++                conn.execute("DELETE FROM public.kacrm_state_stores WHERE schema_name = %s", (schema,))
++        if previous is None:
++            os.environ.pop("HERMES_HOME", None)
++        else:
++            os.environ["HERMES_HOME"] = previous
++
++
++def register(register_backend: Callable[..., None], scopes: Sequence[ProfileScope]) -> None:
++    """Register ``postgres`` over ``scopes`` when KaCRM's backend and a scratch database are available."""
++    if _available():
++        register_backend("postgres", partial(_open_postgres_backend, tuple(scopes)))
 diff --git a/tests/cron/test_coach_digest_delivery.py b/tests/cron/test_coach_digest_delivery.py
 new file mode 100644
 index 0000000000..cadcde6b0a
@@ -41325,7 +41502,7 @@ index 0000000000..645a53949d
 +    assert "alice" not in runner._profile_failed_platforms
 diff --git a/tests/gateway/test_multiplex_identity_per_turn.py b/tests/gateway/test_multiplex_identity_per_turn.py
 new file mode 100644
-index 0000000000..22e82c8d2e
+index 0000000000..3f8fc5b521
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_identity_per_turn.py
 @@ -0,0 +1,269 @@
@@ -41600,7 +41777,7 @@ index 0000000000..22e82c8d2e
 +    assert calls == ["alice", "bob"]
 diff --git a/tests/gateway/test_multiplex_identity_resolution.py b/tests/gateway/test_multiplex_identity_resolution.py
 new file mode 100644
-index 0000000000..a143808bf2
+index 0000000000..2e786e7417
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_identity_resolution.py
 @@ -0,0 +1,216 @@
@@ -42713,7 +42890,7 @@ index 0000000000..91e04fce5a
 +    assert kwargs["token"] == "t"
 diff --git a/tests/skills/conftest.py b/tests/skills/conftest.py
 new file mode 100644
-index 0000000000..1af9457464
+index 0000000000..36ae3083ef
 --- /dev/null
 +++ b/tests/skills/conftest.py
 @@ -0,0 +1,96 @@
@@ -43100,7 +43277,7 @@ new file mode 100644
 index 0000000000..e69de29bb2
 diff --git a/tools/crm/dispatch.py b/tools/crm/dispatch.py
 new file mode 100644
-index 0000000000..91056a540d
+index 0000000000..11a4bb9665
 --- /dev/null
 +++ b/tools/crm/dispatch.py
 @@ -0,0 +1,5760 @@
@@ -48866,7 +49043,7 @@ index 0000000000..91056a540d
 +        }
 diff --git a/tools/crm_tools.py b/tools/crm_tools.py
 new file mode 100644
-index 0000000000..0a6e79e90d
+index 0000000000..8a1ede6add
 --- /dev/null
 +++ b/tools/crm_tools.py
 @@ -0,0 +1,224 @@

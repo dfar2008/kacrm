@@ -15,7 +15,14 @@ from hermes_cloud.app.config import AppConfig
 from hermes_cloud.app.main import create_app
 
 # Pre-import the modules that will be patched so mock.patch can locate them.
-import hermes_cli.dingtalk_auth  # noqa: F401
+# Hermes v1.0 moved the channel adapters into plugins; KaCRM loads its patched
+# copies as ``kacrm_channel_plugins.<name>.<module>`` (hermes_plugin_sync).
+# Pre-load them so mock.patch can locate them.
+import tempfile as _tempfile
+from pathlib import Path
+from hermes_cloud.app.hermes_plugin_sync import import_plugin_module as _import_plugin_module
+_PLUGIN_HOME = Path(_tempfile.mkdtemp(prefix="kacrm-plugin-test-"))
+_import_plugin_module("dingtalk", "dingtalk_auth", _PLUGIN_HOME)
 import hermes_cloud.app.qr.wecom_qr  # noqa: F401
 
 
@@ -110,7 +117,7 @@ def _profile_dir(client, profile_id="p-a"):
 
 class TestDingTalkQR:
     def test_qr_start_returns_session_id_and_qr_url(self, client):
-        with patch("hermes_cli.dingtalk_auth.begin_registration") as mock_begin:
+        with patch("kacrm_channel_plugins.dingtalk.dingtalk_auth.begin_registration") as mock_begin:
             mock_begin.return_value = {
                 "device_code": "DC1",
                 "verification_uri_complete": "https://dingtalk/qr",
@@ -132,7 +139,7 @@ class TestDingTalkQR:
         self, client, tmp_path
     ):
         # Step 1 — start
-        with patch("hermes_cli.dingtalk_auth.begin_registration") as mock_begin:
+        with patch("kacrm_channel_plugins.dingtalk.dingtalk_auth.begin_registration") as mock_begin:
             mock_begin.return_value = {
                 "device_code": "DC1",
                 "verification_uri_complete": "https://dingtalk/qr",
@@ -147,7 +154,7 @@ class TestDingTalkQR:
         sid = start_resp.json()["session_id"]
 
         # Step 2 — poll → completed (SYNC mock)
-        with patch("hermes_cli.dingtalk_auth.poll_registration") as mock_poll:
+        with patch("kacrm_channel_plugins.dingtalk.dingtalk_auth.poll_registration") as mock_poll:
             mock_poll.return_value = {
                 "status": "SUCCESS",
                 "client_id": "CID",
@@ -177,8 +184,8 @@ class TestDingTalkQR:
         """A transient RegistrationError (e.g. oapi.dingtalk.com connect
         timeout) during poll must NOT 500 — it should be swallowed as
         ``pending`` so the SPA keeps polling instead of aborting the scan."""
-        from hermes_cli.dingtalk_auth import RegistrationError
-        with patch("hermes_cli.dingtalk_auth.begin_registration") as mock_begin:
+        from kacrm_channel_plugins.dingtalk.dingtalk_auth import RegistrationError
+        with patch("kacrm_channel_plugins.dingtalk.dingtalk_auth.begin_registration") as mock_begin:
             mock_begin.return_value = {
                 "device_code": "DC2",
                 "verification_uri_complete": "https://dingtalk/qr",
@@ -190,7 +197,7 @@ class TestDingTalkQR:
             )
         sid = start_resp.json()["session_id"]
 
-        with patch("hermes_cli.dingtalk_auth.poll_registration") as mock_poll:
+        with patch("kacrm_channel_plugins.dingtalk.dingtalk_auth.poll_registration") as mock_poll:
             mock_poll.side_effect = RegistrationError("connect timeout")
             poll_resp = client.get(
                 "/api/profiles/p-a/channels/dingtalk/qr/poll",

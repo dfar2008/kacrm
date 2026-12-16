@@ -234,15 +234,11 @@ app.conf.beat_schedule = {
     # crm-daily-coach + weekly-digest moved to per-profile hermes cron
     # (~/.hermes/profiles/<id>/cron/jobs.json) under charter v2 "agent
     # is core, cloud is auxiliary" — see Phase C/D 2026-05-18 migration.
-    # Charter §一原语 ① + §六定律 6 — agent_messages retention.
-    # Mirrors hermes upstream's auto-prune-on-startup feature
-    # (b8663813); on PG we run as a daily beat instead of a per-process
-    # startup hook because cloud has many short-lived worker processes.
-    # Default: keep 90 days. Tunable via env HERMES_AGENT_MESSAGES_RETENTION_DAYS.
-    "agent-messages-retention-daily": {
-        "task": "hermes_cloud.app.celery_app.agent_messages_retention",
-        "schedule": crontab(hour=4, minute=0),  # daily at 04:00 UTC
-    },
+    # Charter §一原语 ① + §六定律 6 — agent transcript retention runs inside
+    # each profile gateway since Hermes v1.0 (Hermes' own auto-prune of ended
+    # sessions, per served profile; seeded by profile_manager's
+    # _ensure_agent_state_config from HERMES_AGENT_MESSAGES_RETENTION_DAYS).
+    # The legacy agent_sessions tables are a migration backup, not pruned.
     # Phase 5.5 — audit_log retention sweep. Monthly cron archives
     # rows older than 90 days to S3-like storage (or local fs by
     # default) then DELETEs them from PG. First-of-month at 04:30 UTC
@@ -379,70 +375,11 @@ def workflow_scheduler_tick():
 
 @app.task(name="hermes_cloud.app.celery_app.agent_messages_retention")
 def agent_messages_retention(retention_days: int | None = None) -> dict:
-    """Prune ``agent_sessions`` (+ their messages via CASCADE) ended
-    longer than the retention window ago. Charter §一原语 ① keeps
-    the upstream Interaction Log append-only by design; this task only
-    bounds the ``agent_sessions`` / ``agent_messages`` session backing.
-
-    Semantics: a session is pruned when ``ended_at IS NOT NULL`` and
-    ``ended_at < now - retention_days``. **Active** sessions (ended_at
-    NULL) are never touched so the agent loop's compaction can still
-    read its full history. ``agent_messages`` rows go via the FK
-    CASCADE; PG's autovacuum reclaims storage.
-
-    Default 90 days. Tunable via env ``HERMES_AGENT_MESSAGES_RETENTION_DAYS``.
-    Set to 0 or negative to disable (compliance archives).
-
-    Returns ``{"deleted_sessions": int, "deleted_messages": int,
-    "skipped": bool}``.
-    """
-    import os
-    import time
-    if retention_days is None:
-        try:
-            retention_days = int(os.environ.get(
-                "HERMES_AGENT_MESSAGES_RETENTION_DAYS", "90",
-            ))
-        except (TypeError, ValueError):
-            retention_days = 90
-    if retention_days <= 0:
-        return {"deleted_sessions": 0, "deleted_messages": 0, "skipped": True}
-
-    try:
-        from hermes.crm.db import db_session
-        with db_session() as db:
-            cutoff = time.time() - (int(retention_days) * 86400)
-            # Count messages about to drop (for telemetry; the DELETE
-            # itself goes via FK CASCADE so we can't RETURNING on the
-            # session DELETE alone).
-            n_msgs = int(db.fetchcolumn(
-                """
-                SELECT count(*) FROM agent_messages m
-                  JOIN agent_sessions s ON s.id = m.session_id
-                 WHERE s.ended_at IS NOT NULL AND s.ended_at < %s
-                """,
-                (cutoff,),
-            ) or 0)
-            rows = db.fetchall(
-                "DELETE FROM agent_sessions "
-                " WHERE ended_at IS NOT NULL AND ended_at < %s "
-                "RETURNING id",
-                (cutoff,),
-            ) or []
-            n_sessions = len(rows)
-        if n_sessions:
-            logger.info(
-                "agent_messages_retention pruned sessions=%d messages=%d days=%d",
-                n_sessions, n_msgs, retention_days,
-            )
-        return {
-            "deleted_sessions": n_sessions,
-            "deleted_messages": n_msgs,
-            "skipped": False,
-        }
-    except Exception:
-        logger.exception("agent_messages_retention failed")
-        raise
+    """Retired: agent transcripts live in each profile's Hermes store, whose gateway prunes ended sessions
+    itself (``sessions.auto_prune`` / ``sessions.retention_days`` in the profile config). Kept registered so a
+    message an older beat queued is acknowledged instead of failing as an unknown task."""
+    return {"deleted_sessions": 0, "deleted_messages": 0, "skipped": True,
+            "reason": "retention runs in each profile gateway"}
 
 
 @app.task(name="hermes_cloud.app.celery_app.memory_ingest_recent")

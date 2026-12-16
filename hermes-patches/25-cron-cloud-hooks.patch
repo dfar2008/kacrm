@@ -1,8 +1,8 @@
 diff --git a/cron/scheduler.py b/cron/scheduler.py
-index ad55899d6a..75358d8a3e 100644
+index 590e2dc244..5f05370384 100644
 --- a/cron/scheduler.py
 +++ b/cron/scheduler.py
-@@ -525,6 +525,27 @@ from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchd
+@@ -545,6 +545,27 @@ from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marke
  # Response marker that suppresses delivery (output is still saved locally for audit).
  SILENT_MARKER = "[SILENT]"
  
@@ -27,14 +27,13 @@ index ad55899d6a..75358d8a3e 100644
 +}
 +
 +
- # Agent-declared failure marker for cron runs. Unlike SILENT, it is deliberately strict so a
- # report that merely quotes the token cannot turn a healthy run into a failed one.
- CRON_FAILURE_MARKER = "[CRON_FAILURE]"
-@@ -3078,6 +3099,29 @@ def _save_compose_deliver(
+ def _is_cron_silence_response(text: str) -> bool:
+     """True when a cron final response should suppress delivery: ``[SILENT]`` (or SILENT /
+     NO_REPLY / NO REPLY) as the whole response OR its own first/last line — NOT mid-sentence.
+@@ -2940,6 +2961,27 @@ def _save_compose_deliver(
      ) = _compose_run_delivery(
          job, success=d.success, error=d.error, final_response=final_response,
          output_file=output_file, agent_declared=d.agent_declared)
-+
 +    # deliver_render jobs: discard the agent's free-text reply
 +    # and build the delivered message deterministically from
 +    # emitted data (e.g. coach cards). This guarantees the push
@@ -56,24 +55,28 @@ index ad55899d6a..75358d8a3e 100644
 +                    job["id"], _render_err,
 +                )
 +
-+
      # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
      d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-     if d.should_deliver and not d.success and job.get("_model_unreachable"):
-@@ -3420,7 +3464,7 @@ def _run_one_job_body(
-             return True
- 
-         # Empty final_response is a soft failure so last_status is not "ok".
--        if d.success and not final_response.strip():
-+        if d.success and not final_response.strip() and not job.get("deliver_render"):
-             d.success = False
-             d.error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
- 
+     if d.should_deliver and not d.success and (job.get("_model_unreachable") or job.get("_session_storage_busy")):
+diff --git a/cron/scheduler_bookkeeping.py b/cron/scheduler_bookkeeping.py
+index 3bb0ab73ae..2d1ee2ea79 100644
+--- a/cron/scheduler_bookkeeping.py
++++ b/cron/scheduler_bookkeeping.py
+@@ -10,6 +10,9 @@ EMPTY_RESPONSE_ERROR = "Agent completed but produced empty response (model error
+ def fail_empty_response(d, final_response):
+     """A "successful" run with a blank answer is a soft failure (never ``ok``): the ordinary tail and
+     receipt recovery both book it, so a recovered whitespace answer cannot turn the job green."""
++    # KaCRM: a deliver_render job builds its notice from emitted data, not the agent reply.
++    if (getattr(d, "job", None) or {}).get("deliver_render"):
++        return
+     if d.success and not str(final_response or "").strip():
+         d.success = False
+         d.error = EMPTY_RESPONSE_ERROR
 diff --git a/cron/scheduler_delivery.py b/cron/scheduler_delivery.py
-index 4fdbd0305f..9b6278ade1 100644
+index 7af3365973..c89a323b2d 100644
 --- a/cron/scheduler_delivery.py
 +++ b/cron/scheduler_delivery.py
-@@ -2019,7 +2019,7 @@ def _deliver_result(
+@@ -1862,7 +1862,7 @@ def _deliver_result(
      # Targets acked with NO evidence (bare SendResult(success=True) — Slack/Matrix/Mattermost);
      # persisted as ``last_delivery_unverified`` so `hermes cron list` shows it.
      unverified_targets: list = []

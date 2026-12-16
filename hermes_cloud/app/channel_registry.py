@@ -279,10 +279,11 @@ async def _probe_weixin(extra: Dict[str, Any], profile_dir: Path) -> ProbeResult
 
     try:
         import aiohttp
-        from gateway.platforms.weixin import (  # type: ignore[import-not-found]
-            ILINK_BASE_URL,
-            _get_config,
-            _make_ssl_connector,
+        from hermes_cloud.app.hermes_plugin_sync import import_plugin_module
+
+        _weixin = import_plugin_module("weixin", "adapter", profile_dir)
+        ILINK_BASE_URL, _get_config, _make_ssl_connector = (
+            _weixin.ILINK_BASE_URL, _weixin._get_config, _weixin._make_ssl_connector,
         )
     except Exception as exc:  # pragma: no cover - import guard
         return ProbeResult(ok=False, error=f"weixin probe unavailable: {exc}")
