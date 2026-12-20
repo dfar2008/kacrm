@@ -90,7 +90,7 @@ export type SSEEvent =
     }
   | {
       type: "turn_done";
-      turnMeta: { total_ms: number; queued_ms?: number | null; api_calls: number; tool_count: number };
+      turnMeta: { total_ms: number; queued_ms?: number | null; api_calls: number | null; tool_count: number | null };
     }
   | { type: "draft_id"; draft_id: number }
   | { type: "done" };
