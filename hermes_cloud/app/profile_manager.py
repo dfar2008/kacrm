@@ -1579,6 +1579,10 @@ class ProfileManager:
             if v:
                 env[var] = v
                 break
+        # The agent store's own DSN wins over the CRM one (persistence_pg.backend.resolve_dsn). It must be a
+        # direct connection: the store keeps a per-profile search_path that transaction pooling would leak.
+        if os.environ.get("KACRM_STATE_DATABASE_URL"):
+            env["KACRM_STATE_DATABASE_URL"] = os.environ["KACRM_STATE_DATABASE_URL"]
 
         # Right-size the subprocess's CRM connection pool. crm.db.get_pool
         # is a per-process singleton, so total PG connections scale with
@@ -2109,6 +2113,10 @@ class ProfileManager:
             if v:
                 env[var] = v
                 break
+        # The agent store's own DSN wins over the CRM one (persistence_pg.backend.resolve_dsn). It must be a
+        # direct connection: the store keeps a per-profile search_path that transaction pooling would leak.
+        if os.environ.get("KACRM_STATE_DATABASE_URL"):
+            env["KACRM_STATE_DATABASE_URL"] = os.environ["KACRM_STATE_DATABASE_URL"]
         env["HERMES_CRM_POOL_MAX"] = os.environ.get(
             "HERMES_CRM_PROFILE_POOL_MAX", "3"
         )

@@ -25,10 +25,21 @@
 # DEFAULT IS DRY-RUN. Pass --apply to touch the server.
 set -euo pipefail
 
+_repo_root_early="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Local connection settings (git-ignored). Values already in the environment win.
+if [[ -f "$_repo_root_early/.env.kacrm-deploy" ]]; then
+    while IFS='=' read -r _k _v; do
+        [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+        [[ -n "${!_k:-}" ]] || export "$_k=$_v"
+    done < "$_repo_root_early/.env.kacrm-deploy"
+fi
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/kacrm_deploy}"
+SSH_KEY="${SSH_KEY/#\~/$HOME}"
 SSH_HOST="${SSH_HOST:-ubuntu@203.0.113.10}"
 REMOTE="${REMOTE:-/opt/kacrm}"
 MODE="${MODE:-source}"
+SERVICE="${KACRM_REMOTE_SERVICE:-kacrm-cloud}"
+DB_NAME="${KACRM_REMOTE_DATABASE:-hermes_crm}"
 SSH="ssh -i $SSH_KEY -o ConnectTimeout=25"
 RSH="ssh -i $SSH_KEY -o ConnectTimeout=25"
 
@@ -100,11 +111,12 @@ cat <<EOF
   .env         <- HERMES_CLOUD_SKIP_PATCHES=1
   migrate      : alembic upgrade head (BEFORE seed; SKIP_MIGRATE=1 to skip)
   seed         : hermes.crm.seed (idempotent: modules/roles/grants)
-  systemd unit : deploy/kacrm-cloud.service -> /etc/systemd/system (diff-gated + daemon-reload)
-  stop         : sudo systemctl stop kacrm-cloud before syncing / migration
-  restart      : sudo systemctl restart kacrm-cloud
+  systemd unit : deploy/kacrm-cloud.service -> /etc/systemd/system (only when SERVICE=kacrm-cloud)
+  agent store  : .env KACRM_STATE_DATABASE_URL <- ALEMBIC_DATABASE_URL when unset (direct, not pgbouncer)
+  stop         : sudo systemctl stop $SERVICE before syncing / migration
+  restart      : sudo systemctl restart $SERVICE
   verify       : /health==200 AND Bearer /crm/records/leads==200  (else AUTO-ROLLBACK)
-  backup       : hermes/ + hermes_cloud/ -> .bak-<ts>, pg_dump hermes_crm
+  backup       : hermes/ + hermes_cloud/ -> .bak-<ts>, pg_dump $DB_NAME
 EOF
 
 if [[ "$APPLY" != "1" ]]; then
@@ -118,25 +130,25 @@ ts="$(date +%Y%m%d-%H%M%S)"
 # 备份保留份数(留最新 N 份,旧的自动清,免撑满磁盘)。可用 KEEP_BACKUPS 覆盖。
 KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
 say "backup -> .bak-$ts + pg_dump (rotate: keep latest $KEEP_BACKUPS)"
-$SSH "$SSH_HOST" "cd '$REMOTE' && cp -a hermes 'hermes.bak-$ts' && cp -a hermes_cloud 'hermes_cloud.bak-$ts' && sudo -u postgres pg_dump hermes_crm > ~/hermes_crm_predeploy-$ts.sql && echo '  backed up code + db'"
+$SSH "$SSH_HOST" "cd '$REMOTE' && cp -a hermes 'hermes.bak-$ts' && cp -a hermes_cloud 'hermes_cloud.bak-$ts' && sudo -u postgres pg_dump $DB_NAME > ~/${DB_NAME}_predeploy-$ts.sql && echo '  backed up code + db'"
 # 轮转:每类备份只留最新 N 份,删更旧的(hermes.bak / hermes_cloud.bak 在 \$REMOTE;pg_dump 在 ~)。
 $SSH "$SSH_HOST" "cd '$REMOTE' && \
   ls -d hermes.bak-* 2>/dev/null | sort -r | tail -n +\$(( $KEEP_BACKUPS + 1 )) | xargs -r rm -rf && \
   ls -d hermes_cloud.bak-* 2>/dev/null | sort -r | tail -n +\$(( $KEEP_BACKUPS + 1 )) | xargs -r rm -rf && \
-  ls ~/hermes_crm_predeploy-*.sql 2>/dev/null | sort -r | tail -n +\$(( $KEEP_BACKUPS + 1 )) | xargs -r rm -f && \
+  ls ~/${DB_NAME}_predeploy-*.sql 2>/dev/null | sort -r | tail -n +\$(( $KEEP_BACKUPS + 1 )) | xargs -r rm -f && \
   echo \"  rotated backups (kept latest $KEEP_BACKUPS); disk: \$(df -h / | awk 'NR==2{print \$4\" free\"}')\""
 
 rollback() {
     trap - ERR  # never recursively retry a failed rollback
     say "!!! AUTO-ROLLBACK (restore .bak-$ts) !!!"
-    $SSH "$SSH_HOST" "cd '$REMOTE' && rm -rf hermes hermes_cloud && mv 'hermes.bak-$ts' hermes && mv 'hermes_cloud.bak-$ts' hermes_cloud && sudo systemctl restart kacrm-cloud && echo '  rolled back to pre-deploy code'"
+    $SSH "$SSH_HOST" "cd '$REMOTE' && rm -rf hermes hermes_cloud && mv 'hermes.bak-$ts' hermes && mv 'hermes_cloud.bak-$ts' hermes_cloud && sudo systemctl restart $SERVICE && echo '  rolled back to pre-deploy code'"
 }
 
 # A running gateway can hold agent_sessions then agent_messages while the
 # migration needs both exclusively. Stop the service (including its gateway
 # children) before replacing source files or taking schema locks.
-say "stop kacrm-cloud for code sync and migration"
-$SSH "$SSH_HOST" "sudo systemctl stop kacrm-cloud"
+say "stop $SERVICE for code sync and migration"
+$SSH "$SSH_HOST" "sudo systemctl stop $SERVICE"
 # Restore service/code on any subsequent unhandled failure, including rsync.
 trap 'deploy_status=$?; trap - ERR; rollback; exit "$deploy_status"' ERR
 
@@ -182,7 +194,11 @@ $SSH "$SSH_HOST" "cd '$REMOTE' && \
 # The subsequent `systemctl restart kacrm-cloud` reloads agent tool code so new
 # tool params (e.g. ai_fill) take effect too. Non-fatal.
 say "sync bundled skills → per-profile copies"
-$SSH "$SSH_HOST" "cd '$REMOTE' && bash scripts/sync-profile-skills.sh '${PROFILES_ROOT:-/home/ubuntu/.kacrm/profiles}' '$REMOTE/hermes/skills'" \
+# Profiles live under the cloud's HERMES_HOME_ROOT (.env); PROFILES_ROOT overrides.
+$SSH "$SSH_HOST" "cd '$REMOTE' && root='${PROFILES_ROOT:-}'; \
+    [ -n \"\$root\" ] || root=\"\$(grep -m1 '^HERMES_HOME_ROOT=' .env | cut -d= -f2-)/profiles\"; \
+    [ \"\$root\" != /profiles ] || root=/home/ubuntu/.kacrm/profiles; \
+    bash scripts/sync-profile-skills.sh \"\$root\" '$REMOTE/hermes/skills'" \
     || say "  skill sync non-fatal failure (continuing)"
 
 # ── 4d. Ensure mmx-cli (MiniMax CLI) — web_search backend ─────────────
@@ -201,7 +217,9 @@ $SSH "$SSH_HOST" "if ! command -v mmx >/dev/null 2>&1; then sudo npm install -g 
 # exactly what the feature avoids. Ship it from the repo, install diff-gated:
 # only overwrite + daemon-reload when it actually differs, so the step-7
 # restart picks up any change. Backs up the old unit. Non-fatal.
-if [[ -f "$repo_root/deploy/kacrm-cloud.service" ]]; then
+if [[ "$SERVICE" != "kacrm-cloud" ]]; then
+    say "  SERVICE=$SERVICE — the repo unit describes kacrm-cloud; leaving the server's unit alone"
+elif [[ -f "$repo_root/deploy/kacrm-cloud.service" ]]; then
     say "sync systemd unit (deploy/kacrm-cloud.service, diff-gated)"
     rsync -az -e "$RSH" "$repo_root/deploy/kacrm-cloud.service" "$SSH_HOST:/tmp/kacrm-cloud.service.staged"
     $SSH "$SSH_HOST" "
@@ -222,6 +240,16 @@ fi
 # ── 5. env: patcher off ───────────────────────────────────────────────
 $SSH "$SSH_HOST" "cd '$REMOTE' && (grep -q '^HERMES_CLOUD_SKIP_PATCHES=' .env && sed -i 's/^HERMES_CLOUD_SKIP_PATCHES=.*/HERMES_CLOUD_SKIP_PATCHES=1/' .env || echo 'HERMES_CLOUD_SKIP_PATCHES=1' >> .env)"
 
+# ── 5a. env: agent store DSN (Hermes v1.0 postgres provider) ──────────
+# The store keeps a session-level search_path per profile schema, which a
+# transaction-pooling pgbouncer would hand to other clients. Point it at the
+# direct connection (the one migrations use) unless one is configured.
+$SSH "$SSH_HOST" "cd '$REMOTE' && if ! grep -q '^KACRM_STATE_DATABASE_URL=' .env; then \
+    direct=\$(grep -m1 '^ALEMBIC_DATABASE_URL=' .env | cut -d= -f2-); \
+    if [ -n \"\$direct\" ]; then echo \"KACRM_STATE_DATABASE_URL=\$direct\" >> .env && echo '  KACRM_STATE_DATABASE_URL <- ALEMBIC_DATABASE_URL'; \
+    else echo '  WARNING: no ALEMBIC_DATABASE_URL; set KACRM_STATE_DATABASE_URL to a direct (non-pgbouncer) DSN'; fi; \
+  else echo '  KACRM_STATE_DATABASE_URL already set'; fi" || { say "agent store DSN setup failed"; rollback; exit 1; }
+
 # ── 5b. MIGRATE DB to head (BEFORE seed/restart) ──────────────────────
 # 历史坑:过去 deploy 只 rsync 迁移文件、不执行,prod 库滞后 → 新代码撞旧
 # schema 报 500(自定义模块/附件落库/归档)。现在部署即升库。
@@ -236,7 +264,7 @@ if [[ "${SKIP_MIGRATE:-0}" != "1" ]]; then
         echo \"  current: \$(.venv/bin/python -m alembic current 2>/dev/null | tail -1)\" && \
         echo \"  heads:   \$(.venv/bin/python -m alembic heads 2>/dev/null | tail -1)\" && \
         .venv/bin/python -m alembic upgrade head 2>&1 | tail -10" \
-        || { say "❌ alembic upgrade failed — DB 维持原状(pg_dump 在 ~/hermes_crm_predeploy-$ts.sql);回滚代码并中止"; rollback; exit 1; }
+        || { say "❌ alembic upgrade failed — DB 维持原状(pg_dump 在 ~/${DB_NAME}_predeploy-$ts.sql);回滚代码并中止"; rollback; exit 1; }
 else
     say "SKIP_MIGRATE=1 — 跳过 alembic upgrade(纯代码部署)"
 fi
@@ -247,8 +275,8 @@ say "seed (hermes.crm.seed)"
 $SSH "$SSH_HOST" "cd '$REMOTE' && set -o pipefail && set -a && . ./.env >/dev/null 2>&1 && set +a && export PYTHONPATH=\$PWD:\$PWD/hermes && export HERMES_CRM_DATABASE_URL=\"\${ALEMBIC_DATABASE_URL:-\${HERMES_CRM_DATABASE_URL:-}}\" && .venv/bin/python -c 'from hermes.crm.seed import seed; seed()' 2>&1 | tail -6" || { say "seed failed"; rollback; exit 1; }
 
 # ── 7. restart ────────────────────────────────────────────────────────
-say "restart kacrm-cloud"
-$SSH "$SSH_HOST" "sudo systemctl restart kacrm-cloud" || { rollback; exit 1; }
+say "restart $SERVICE"
+$SSH "$SSH_HOST" "sudo systemctl restart $SERVICE" || { rollback; exit 1; }
 
 # Poll for the app to actually SERVE /health before verifying. The cloud
 # takes ~30-40s to boot (hermes patch apply + per-profile subprocess
@@ -265,9 +293,9 @@ say "verify /health + authenticated /crm/records/leads"
 # (heredoc inside $() confuses the parser). Quoted 'REMOTE' = no local
 # expansion; the remote bash evaluates $key etc.
 _vtmp="$(mktemp)"
-$SSH "$SSH_HOST" "bash -s" > "$_vtmp" <<'REMOTE'
+$SSH "$SSH_HOST" "DB_NAME='$DB_NAME' bash -s" > "$_vtmp" <<'REMOTE'
 h=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8765/health)
-key=$(sudo -u postgres psql -d hermes_crm -tAc "SELECT api_key FROM users WHERE is_admin=TRUE ORDER BY id LIMIT 1;" | tr -d '[:space:]')
+key=$(sudo -u postgres psql -d "$DB_NAME" -tAc "SELECT api_key FROM users WHERE is_admin=TRUE ORDER BY id LIMIT 1;" | tr -d '[:space:]')
 c=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" 'http://localhost:8765/crm/records/leads?limit=1')
 m=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $key" 'http://localhost:8765/crm/modules')
 echo "health=$h crm_records=$c crm_modules=$m"
@@ -281,7 +309,7 @@ if [[ "$verify" == *"health=200"* && "$verify" == *"crm_records=200"* && "$verif
     say "   first deploy of v1.0.4: copy legacy agent sessions into the profile stores once profiles"
     say "   have restarted on persistence.provider=postgres (read-only on the old tables, idempotent):"
     say "     ssh $SSH_HOST \"cd $REMOTE && set -a && . ./.env && set +a && \\"
-    say "       .venv/bin/python scripts/migrate_agent_sessions_to_profile_stores.py --dry-run\"   # then without --dry-run"
+    say "       .venv/bin/python scripts/migrate_agent_sessions_to_profile_stores.py --dsn \\\"\\\$KACRM_STATE_DATABASE_URL\\\" --dry-run\"   # then without --dry-run"
 else
     say "❌ VERIFY FAILED: $verify"
     rollback
