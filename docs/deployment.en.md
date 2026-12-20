@@ -186,6 +186,8 @@ bash scripts/deploy-to-server.sh
 bash scripts/deploy-to-server.sh --apply
 ```
 
+Before `--apply`, the script checks that the current branch is `main`, nothing tracked is modified, HEAD equals `origin/main`, and every CI check GitHub has for that commit (`.github/workflows/ci.yml`) passed. If any check fails it stops; a dry-run only warns. `ALLOW_UNVERIFIED_DEPLOY=1` overrides this for an emergency.
+
 The script enforces the v1.0.4 SHA, sends a pre-patched Hermes checkout, the channel plugins with their patches, and the installation marker, rebuilds the frontend, then backs up, stops services, synchronizes files, installs additional dependencies, migrates, seeds, restarts, and verifies health and authenticated CRM APIs.
 
 On the first upgrade from v0.21.6 to v1.0.4, agent sessions go to each profile's PostgreSQL schema (`persistence.provider: postgres`) once the profile restarts. After the profiles have restarted, run `scripts/migrate_agent_sessions_to_profile_stores.py` on the server, first with `--dry-run`, to copy the sessions from the legacy `agent_sessions` / `agent_messages` tables (read-only on the old tables, safe to re-run). The script prints this command on success.

@@ -49,6 +49,58 @@ OUT="$repo_root/dist/deploy"
 APPLY=0; [[ "${1:-}" == "--apply" ]] && APPLY=1
 say(){ echo "[deploy] $*"; }
 
+# ── 0. Only deploy what main has and CI has passed ────────────────────
+# Production must run a reviewed, merged, CI-green commit: the current branch
+# is main, nothing tracked is modified, HEAD is origin/main, and every check
+# run GitHub has for that commit succeeded (.github/workflows/ci.yml).
+# DRY-RUN only warns. ALLOW_UNVERIFIED_DEPLOY=1 overrides for an emergency.
+deploy_gate() {
+    local problems=() branch head remote_head checks
+    branch="$(git rev-parse --abbrev-ref HEAD)"
+    [[ "$branch" == "main" ]] || problems+=("current branch is '$branch', not main")
+    git diff --quiet && git diff --cached --quiet \
+        || problems+=("tracked files have uncommitted changes")
+    head="$(git rev-parse HEAD)"
+    if git fetch -q origin main 2>/dev/null; then
+        remote_head="$(git rev-parse origin/main)"
+        [[ "$head" == "$remote_head" ]] || problems+=("HEAD ${head:0:8} is not origin/main ${remote_head:0:8}")
+    else
+        problems+=("cannot fetch origin/main")
+    fi
+    if command -v gh >/dev/null 2>&1; then
+        # One line per check run: "<status> <conclusion> <name>".
+        if checks="$(gh api "repos/{owner}/{repo}/commits/$head/check-runs" \
+                --jq '.check_runs[] | "\(.status) \(.conclusion) \(.name)"' 2>/dev/null)"; then
+            if [[ -z "$checks" ]]; then
+                problems+=("no CI checks reported for ${head:0:8}")
+            else
+                while read -r status conclusion name; do
+                    [[ "$status" == "completed" && "$conclusion" =~ ^(success|skipped|neutral)$ ]] \
+                        || problems+=("CI check '$name' is $status/$conclusion")
+                done <<< "$checks"
+            fi
+        else
+            problems+=("cannot read CI status from GitHub (gh api failed)")
+        fi
+    else
+        problems+=("gh CLI not found; cannot verify CI")
+    fi
+    if (( ${#problems[@]} == 0 )); then
+        say "gate: main @ ${head:0:8}, clean, pushed, CI green"
+        return 0
+    fi
+    for p in "${problems[@]}"; do say "gate: $p"; done
+    if [[ "${ALLOW_UNVERIFIED_DEPLOY:-0}" == "1" ]]; then
+        say "gate: ALLOW_UNVERIFIED_DEPLOY=1 — continuing anyway"
+    elif [[ "$APPLY" == "1" ]]; then
+        echo "FATAL: deploy gate failed (merge to main and wait for CI, or set ALLOW_UNVERIFIED_DEPLOY=1)" >&2
+        exit 1
+    else
+        say "gate: DRY-RUN continues; --apply would stop here"
+    fi
+}
+deploy_gate
+
 # ── 1. Verify + stage hermes/ (pre-patched v1.0.4, from live tree) ────
 HERMES_VERSION="1.0.4"
 HERMES_SHA="3158e0779add50282a6fa69e16e4eb2a26a9a623"

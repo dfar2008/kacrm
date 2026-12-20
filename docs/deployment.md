@@ -186,6 +186,8 @@ bash scripts/deploy-to-server.sh
 bash scripts/deploy-to-server.sh --apply
 ```
 
+`--apply` 前脚本先检查：当前在 `main`、没有未提交的改动、与 `origin/main` 一致，且该提交在 GitHub 上的 CI（`.github/workflows/ci.yml`）全部通过；任一不满足就停止（dry-run 只提示）。紧急情况可设 `ALLOW_UNVERIFIED_DEPLOY=1` 跳过。
+
 脚本对 v1.0.4 SHA 硬校验，发送预先打补丁的 Hermes、渠道插件及其补丁和安装标记、重建前端，再备份、停止服务、同步、补装依赖、迁移、seed、重启，验证健康与认证 CRM 接口。
 
 从 v0.21.6 首次升级到 v1.0.4 时，profile 重启后 Agent 会话写入各 profile 的 PostgreSQL schema（`persistence.provider: postgres`）。确认 profile 已重启后，在服务器上先 `--dry-run` 再正式执行 `scripts/migrate_agent_sessions_to_profile_stores.py`，把旧表 `agent_sessions` / `agent_messages` 的会话复制进来（只读旧表，可重复执行）；脚本成功时也会打印这条命令。
