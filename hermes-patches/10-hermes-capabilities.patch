@@ -48019,10 +48019,10 @@ index 0000000000..11a4bb9665
 +        }
 diff --git a/tools/crm_tools.py b/tools/crm_tools.py
 new file mode 100644
-index 0000000000..8a1ede6add
+index 0000000000..71c35f9c97
 --- /dev/null
 +++ b/tools/crm_tools.py
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,230 @@
 +"""CRM tools — first-class hermes built-in (Charter v2 Phase 4b'.1.a, 2026-05-06).
 +
 +Replaces the ``hermes_cloud.plugins.crm_tools`` entry-point plugin with
@@ -48201,11 +48201,12 @@ index 0000000000..8a1ede6add
 +    emoji="\U0001f4bc",
 +)
 +
-+# Register the real CRM tools when either:
-+#   - CRM_USER_ID is set at import (per-profile subprocess, non-multiplex), OR
++# Register the real CRM tools when any of:
++#   - CRM_USER_ID is set at import (per-profile subprocess, non-multiplex),
 +#   - the process is a profile multiplexer (identity resolves per turn, so a
 +#     concrete import-time user_id is NOT required — the handler fails closed
-+#     if a turn ever reaches it without a scope).
++#     if a turn ever reaches it without a scope),
++#   - the cloud spawned this gateway (HERMES_CLOUD_INTERNAL_KEY; see below).
 +# Standalone hermes (no cloud, not multiplexed) still registers only the
 +# sentinel, preserving upstream's "hermes works without hermes_cloud" property.
 +try:
@@ -48213,7 +48214,12 @@ index 0000000000..8a1ede6add
 +except Exception:  # pragma: no cover - defensive
 +    _multiplex = False
 +
-+if _user_id is not None or _multiplex:
++# A gateway the cloud spawned carries HERMES_CLOUD_INTERNAL_KEY. Hermes v1.0 can import tool modules
++# before the gateway turns multiplexing on, so the import-time flag alone would leave a multiplexed
++# cloud gateway with only the sentinel. Identity still resolves per call (``_resolve_identity``).
++_cloud_spawned = bool(os.environ.get("HERMES_CLOUD_INTERNAL_KEY", "").strip())
++
++if _user_id is not None or _multiplex or _cloud_spawned:
 +    try:
 +        # Phase 4b'.1.b: dispatch moved to hermes/tools/crm/dispatch.py.
 +        try:

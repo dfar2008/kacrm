@@ -47,7 +47,7 @@ agent_files=(agent/chat_completion_helpers.py agent/conversation_loop.py agent/m
   agent/session_persistence.py agent/skill_utils.py agent/system_prompt.py agent/tool_executor.py agent/turn_context.py
   agent/turn_final_response.py agent/turn_request_assembly.py agent/turn_response_check.py agent/turn_truncation.py
   agent/turn_usage.py hermes_cli/config_defaults.py tools/clarify_tool.py tools/skill_manager_guards.py
-  tools/skill_manager_tool.py tools/toolsets.py tools/web_tools.py)
+  tools/skill_manager_tool.py tools/toolsets.py tools/web_tools.py tools/registry.py)
 persistence_files=(persistence_assembly.py persistence/sqlite/authority/subagents.py
   persistence/sqlite/conversation/_store/timeline.py persistence/sqlite/gateway/_hosted_store.py
   persistence/sqlite/gateway/hosted_room_attachments.py persistence/sqlite/gateway/hosted_rooms.py

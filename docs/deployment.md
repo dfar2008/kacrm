@@ -45,7 +45,8 @@ uv pip install --python .venv/bin/python \
   'PyJWT[crypto]==2.13.0' 'aiohttp>=3.13.3,<4' \
   truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
   defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 \
-  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16'
+  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16' \
+  'cryptography>=50.0.0,<51'
 
 cd frontend
 npm ci
@@ -53,7 +54,7 @@ npm run build
 cd ..
 ```
 
-`defusedxml`、`qrcode`、`lark-oapi`、`dingtalk-*` 和 `websockets` 的固定版本来自渠道插件（见 `hermes-plugins/<name>/pyproject.toml`）。渠道插件不需要单独安装：云端启动 profile 时把插件复制进该 profile 的 `plugins/` 目录并应用补丁。
+`defusedxml`、`qrcode`、`lark-oapi`、`dingtalk-*`、`websockets` 和 `cryptography` 的版本要求来自渠道插件（见 `hermes-plugins/<name>/pyproject.toml`）。渠道插件不需要单独安装：云端启动 profile 时把插件复制进该 profile 的 `plugins/` 目录并应用补丁。
 
 这是基础环境；启用的模型、渠道、浏览器和文档工具可能需要相应可选依赖，对照 `hermes/pyproject.toml` 的 extras 安装并验证实际功能。
 

@@ -226,7 +226,7 @@ rsync -az --exclude='__pycache__' -e "$RSH" "$repo_root/scripts/" "$SSH_HOST:$RE
 # from hermes-plugins/<name>/pyproject.toml.
 RUNTIME_DEPS="truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
 defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 \
-'websockets>=15.0.1,<16'"
+'websockets>=15.0.1,<16' 'cryptography>=50.0.0,<51'"
 # The service is already stopped here, so a slow index means downtime: KACRM_REMOTE_PIP_INDEX names a
 # nearby mirror (e.g. the cloud provider's internal one), and the install is bounded by a timeout.
 PIP_INDEX_ARGS=""

@@ -58,7 +58,7 @@ jobs:
           .venv/bin/pip install -q -r deploy/container/kacrm-agent-requirements.txt
           .venv/bin/pip install -q truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 \
             'nemo-relay>=0.11,<0.12' lark-oapi==1.7.5 dingtalk-stream==0.24.3 \
-            alibabacloud-dingtalk==2.2.65
+            alibabacloud-dingtalk==2.2.65 'cryptography>=50.0.0,<51'
       - name: Shell scripts parse
         run: for f in scripts/*.sh; do bash -n "$f"; done
       - name: Upgrade-acceptance gate
