@@ -7,8 +7,9 @@ directly, so they passed while production agents had no CRM tools at all and
 fell back to raw SQL through the terminal.
 
 These tests run discovery the way a gateway does, in a fresh interpreter (no
-stubbed packages, no module already imported), and check the CRM toolset is
-registered and offered as a toolset.
+CRM module imported beforehand), and check the CRM toolset is registered and
+offered as a toolset. Only ``build_crm_tools`` is replaced, since it describes
+the tools from the CRM database's module metadata.
 """
 from __future__ import annotations
 
@@ -26,6 +27,13 @@ import json, logging, io
 _log = io.StringIO()
 _h = logging.StreamHandler(_log); _h.setLevel(logging.INFO)
 logging.getLogger("tools.crm_tools").addHandler(_h); logging.getLogger("tools.crm_tools").setLevel(logging.INFO)
+# build_crm_tools() reads module metadata from the CRM database to describe the tools. This test is about
+# discovery wiring, not the database, so it describes four tools without one.
+from types import SimpleNamespace
+import tools.crm.dispatch as _dispatch
+_dispatch.build_crm_tools = lambda: [
+    SimpleNamespace(name=n, description=n, input_schema={"type": "object", "properties": {}})
+    for n in ("crm_search", "crm_get", "crm_write", "crm_note_create")]
 from tools.registry import discover_builtin_tools, registry, _TOOL_MODULES
 imported = discover_builtin_tools()
 from tools.toolsets import _get_plugin_toolset_keys
