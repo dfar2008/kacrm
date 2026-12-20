@@ -10,7 +10,7 @@
 
 KaCRM is a conversational AI CRM powered by [Hermes Agent](https://github.com/NousResearch/hermes-agent). Manage customers and sales processes through configurable business views, use natural language to find information and work with CRM tools, and govern operations with permissions, approvals, and audit trails.
 
-[User Guide](docs/user-guide.en.md) · [Deployment Guide](docs/deployment.en.md) · [Hermes Upgrade Notes](docs/2026-10-12-hermes-v0.21.6-upgrade.en.md) · [Script Reference](scripts/README.en.md) · [Report an Issue](https://github.com/dfar2008/kacrm/issues)
+[User Guide](docs/user-guide.en.md) · [Deployment Guide](docs/deployment.en.md) · [Hermes Upgrade Notes](docs/2026-12-20-hermes-v1.0.4-upgrade.en.md) · [Script Reference](scripts/README.en.md) · [Report an Issue](https://github.com/dfar2008/kacrm/issues)
 
 ## Product Architecture
 
@@ -153,7 +153,7 @@ git clone --recurse-submodules https://github.com/dfar2008/kacrm.git
 cd kacrm
 ```
 
-Hermes Agent is pinned to **v0.21.6**, commit `818c13be1dc4fd28987e1e881a9408224afd4535`. CRM extensions and cloud integration live in `hermes-patches/`. Upgrades must validate both the submodule and its patches.
+Hermes Agent is pinned to **v1.0.4**, commit `3158e0779add50282a6fa69e16e4eb2a26a9a623`. CRM extensions and cloud integration live in `hermes-patches/`; the Feishu, Weixin, DingTalk and WeCom channel plugins are pinned in `hermes-plugins/` with KaCRM's changes in `hermes-plugin-patches/`. Upgrades must validate the submodule, its patches and the plugins.
 
 ### 2. Initialize the environment
 

@@ -53,10 +53,15 @@ def test_clarify_tool_registered_and_schema_valid():
 def test_skill_nudge_gate_present():
     """turn_finalizer must still gate skill review on the counter+tool and spawn
     the background review — the mechanism the autonomous skill-creation rides."""
+    # v1.0: the gate moved to agent.review_signals.skill_review_due; turn_finalizer
+    # calls it and spawns the review.
+    import agent.review_signals as rs
     import agent.turn_finalizer as tf
+    gate = open(rs.__file__, encoding="utf-8").read()
+    assert "_iters_since_skill" in gate and "_skill_nudge_interval" in gate
+    assert "skill_manage" in gate  # gated on the tool being available
     src = open(tf.__file__, encoding="utf-8").read()
-    assert "_iters_since_skill" in src and "_skill_nudge_interval" in src
-    assert "skill_manage" in src  # gated on the tool being available
+    assert "skill_review_due(" in src
     assert "_spawn_background_review" in src
 
 
@@ -71,7 +76,8 @@ def test_clarify_callback_wired_in_gateway():
     """The gateway must still wire clarify_callback → adapter.send_clarify, and
     still suppress the truncated tool-progress bubble for clarify."""
     import inspect
+    import gateway.run_turn_progress as progress
     from gateway.run_turn_runner import TurnRunner
-    src = inspect.getsource(TurnRunner)
-    assert "send_clarify" in src
-    assert 'tool_name == "clarify"' in src  # progress-bubble suppression hook
+    assert "send_clarify" in inspect.getsource(TurnRunner)
+    # v1.0: progress rendering moved to gateway.run_turn_progress.
+    assert 'tool_name == "clarify"' in inspect.getsource(progress)  # progress-bubble suppression hook

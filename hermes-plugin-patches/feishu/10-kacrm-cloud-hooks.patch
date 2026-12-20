@@ -1,0 +1,198 @@
+diff --git a/adapter.py b/adapter.py
+index 150c4b0..c169e9d 100644
+--- a/adapter.py
++++ b/adapter.py
+@@ -107,6 +107,8 @@ from gateway.platforms._shared import (
+ 
+ 
+ logger = logging.getLogger(__name__)
++# A table's header/body separator row ("| --- | :-: |"), possibly indented.
++_MARKDOWN_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|[-|: ]+\|\s*$")
+ 
+ # ``Platform(PLATFORM_NAME)`` is resolved at call time: once core no longer ships Feishu the member exists
+ # only after this plugin's PlatformEntry is registered.
+@@ -464,6 +466,55 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
+ 
+ # --- Post payload builders and parsers ---
+ 
++def _isolate_markdown_tables(content: str) -> str:
++    """Wrap markdown table blocks in code fences for Feishu post rendering.
++
++    Feishu post 'md' elements drop table markup entirely (the message renders
++    blank), so tables cannot ship as-is inside a post. Fencing each table as a
++    code block keeps it visible — monospaced pipes stay aligned — while the
++    surrounding prose keeps real markdown rendering. Tables already inside a
++    fenced code block are left untouched.
++    """
++    if "|" not in content:
++        return content
++    lines = content.splitlines()
++    out: List[str] = []
++    in_code_block = False
++    i = 0
++    while i < len(lines):
++        line = lines[i]
++        stripped = line.strip()
++        if in_code_block:
++            out.append(line)
++            if _MARKDOWN_FENCE_CLOSE_RE.match(stripped):
++                in_code_block = False
++            i += 1
++            continue
++        if _MARKDOWN_FENCE_OPEN_RE.match(stripped):
++            out.append(line)
++            in_code_block = True
++            i += 1
++            continue
++        if (
++            stripped.startswith("|")
++            and i + 1 < len(lines)
++            and _MARKDOWN_TABLE_SEPARATOR_RE.match(lines[i + 1])
++        ):
++            out.append("```")
++            while i < len(lines) and lines[i].strip().startswith("|"):
++                out.append(lines[i])
++                i += 1
++            out.append("```")
++            continue
++        out.append(line)
++        i += 1
++    result = "\n".join(out)
++    if content.endswith("\n") and not result.endswith("\n"):
++        result += "\n"
++    return result
++
++
++
+ def _build_markdown_post_payload(content: str) -> str:
+     rows = _build_markdown_post_rows(content)
+     return json.dumps({"zh_cn": {"content": rows}}, ensure_ascii=False)
+@@ -3766,7 +3817,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
+         # split at MAX_MESSAGE_LENGTH, the per-chunk regex would otherwise mis-classify a plain-prose chunk
+         # as ``text``. See #26841.
+         if prefer_post or _MARKDOWN_HINT_RE.search(content):
+-            return "post", _build_markdown_post_payload(content)
++            # KaCRM: fence tables — observed rendering blank in Feishu post md (re-verify live).
++            return "post", _build_markdown_post_payload(_isolate_markdown_tables(content))
+         return "text", json.dumps({"text": content}, ensure_ascii=False)
+ 
+     @staticmethod
+@@ -4535,6 +4587,118 @@ _MIGRATION_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
+ _MIGRATION_AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"}
+ 
+ 
++# =============================================================================
++# Non-blocking QR flow — start + poll-once primitives
++#
++# hermes-cloud drives this from HTTP handlers (SPA scan-to-connect),
++# where the synchronous ``qr_register()`` blocking poll loop doesn't
++# fit. The two functions below let the caller own the loop:
++#
++#   start = qr_start(domain="feishu")
++#   # show start["qr_url"] in the browser
++#   while True:
++#       r = qr_poll_once(start["device_code"], start["domain"])
++#       if r["status"] == "completed":
++#           creds = r["creds"]; break
++#       if r["status"] in ("expired", "denied", "error"):
++#           break
++#       sleep(start["interval"])
++#
++# ``qr_register()`` remains the convenience wrapper for the CLI wizard.
++# =============================================================================
++
++
++def qr_start(domain: str = "feishu") -> dict:
++    """Begin the device-code flow and return the QR URL + device_code.
++
++    Non-blocking. Caller drives the poll loop (see :func:`qr_poll_once`).
++    Returns::
++
++        {
++            "device_code": str,    # opaque token to pass to qr_poll_once
++            "user_code":   str,    # human-readable code shown alongside QR
++            "qr_url":      str,    # URL to embed in <img src=> or QR generator
++            "interval":    int,    # recommended seconds between polls
++            "expire_in":   int,    # seconds until device_code expires
++            "domain":      str,    # echoes input — pass into qr_poll_once
++        }
++
++    Raises ``RuntimeError`` if the Feishu registration environment
++    doesn't support client_secret auth (mostly a self-hosted-Lark
++    misconfiguration; standard Feishu / Lark always do).
++    """
++    _init_registration(domain)
++    begin = _begin_registration(domain)
++    return {
++        "device_code": begin["device_code"],
++        "user_code": begin.get("user_code", ""),
++        "qr_url": begin["qr_url"],
++        "interval": begin.get("interval") or 5,
++        "expire_in": begin.get("expire_in") or 600,
++        "domain": domain,
++    }
++
++
++def qr_poll_once(device_code: str, domain: str = "feishu") -> dict:
++    """Poll the registration endpoint exactly once. Non-blocking.
++
++    Returns one of (status discriminated union)::
++
++        {"status": "pending"}                                  # keep polling
++        {"status": "completed", "creds": {...}, "domain": str} # app provisioned
++        {"status": "denied"}                                   # user rejected on phone
++        {"status": "expired"}                                  # device_code stale
++        {"status": "error", "message": str}                    # transport/parse failure
++
++    On ``completed``, ``creds`` matches the shape ``qr_register``
++    returns: ``{app_id, app_secret, domain, open_id, bot_name,
++    bot_open_id}``. The ``domain`` top-level key reflects auto-
++    detection — if the user's tenant is Lark even though we started
++    polling against Feishu, this comes back as ``"lark"``.
++    """
++    base_url = _accounts_base_url(domain)
++    try:
++        res = _post_registration(base_url, {
++            "action": "poll",
++            "device_code": device_code,
++            "tp": "ob_app",
++        })
++    except (URLError, OSError, json.JSONDecodeError) as exc:
++        return {"status": "error", "message": f"transport: {exc}"}
++
++    # Domain auto-detection — Feishu's poll endpoint reports tenant
++    # brand mid-flow. Forward this so the caller's next poll hits the
++    # right base URL on the next iteration.
++    user_info = res.get("user_info") or {}
++    detected_domain = domain
++    if user_info.get("tenant_brand") == "lark":
++        detected_domain = "lark"
++
++    if res.get("client_id") and res.get("client_secret"):
++        creds = {
++            "app_id": res["client_id"],
++            "app_secret": res["client_secret"],
++            "domain": detected_domain,
++            "open_id": user_info.get("open_id"),
++        }
++        # Probe bot info — best-effort, don't fail the registration
++        bot_info = probe_bot(creds["app_id"], creds["app_secret"], creds["domain"])
++        creds["bot_name"] = (bot_info or {}).get("bot_name")
++        creds["bot_open_id"] = (bot_info or {}).get("bot_open_id")
++        return {"status": "completed", "creds": creds, "domain": detected_domain}
++
++    error = res.get("error", "")
++    if error == "access_denied":
++        return {"status": "denied"}
++    if error == "expired_token":
++        return {"status": "expired"}
++    if error and error != "authorization_pending":
++        return {"status": "error", "message": error}
++
++    return {"status": "pending", "domain": detected_domain}
++
++
++
+ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False):
+     """standalone_sender_fn: out-of-process delivery (cron without gateway) via a transient adapter."""
+     if not await asyncio.to_thread(_load_lark_oapi):

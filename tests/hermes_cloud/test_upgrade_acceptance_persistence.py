@@ -26,22 +26,19 @@ def _has_var_keyword(func) -> bool:
     )
 
 
-# ── sqlite (_SqliteSessionDB) — upstream impl, must absorb cloud kwargs ───────
+# ── v1.0 state store: postgres provider (persistence_pg) ─────────────────────
+# Hermes v1.0 replaced SessionDB with repository-based persistence; the old
+# ``_SqliteSessionDB`` kwargs checks no longer apply. KaCRM's provider runs
+# upstream's repositories unchanged — tests/persistence_pg/test_state_store_contract.py
+# guards its overrides. Here: profiles still opt in, and turn timing still lands.
 
-def test_sqlite_append_message_absorbs_kwargs():
-    from hermes_state import _SqliteSessionDB
-    assert _has_var_keyword(_SqliteSessionDB.append_message), (
-        "sqlite append_message must accept **kwargs so cloud-only storage "
-        "fields (duration_ms / turn_meta) don't TypeError (the v0.18 regression)"
+def test_profiles_opt_into_postgres_provider():
+    import hermes_cloud.app.profile_manager as pm
+    src = open(pm.__file__, encoding="utf-8").read()
+    assert "KACRM_AGENT_STATE_PROVIDER" in src and '"postgres"' in src, (
+        "profile_manager no longer writes persistence.provider: postgres — new turns "
+        "would go to per-profile SQLite files outside the CRM database"
     )
-
-
-def test_sqlite_sessiondb_core_methods():
-    # set_turn_meta is a cloud-only (PgSessionDB) method — the upstream sqlite
-    # impl carries only the core transcript methods.
-    from hermes_state import _SqliteSessionDB
-    for m in ("create_session", "append_message", "get_messages"):
-        assert callable(getattr(_SqliteSessionDB, m, None)), f"sqlite SessionDB lost {m}"
 
 
 # ── PgSessionDB (cloud impl) — parity with the upstream contract ─────────────

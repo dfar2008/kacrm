@@ -1,0 +1,86 @@
+diff --git a/adapter.py b/adapter.py
+index edf3594..d8f8ed9 100644
+--- a/adapter.py
++++ b/adapter.py
+@@ -431,6 +431,39 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
+             return None
+         return payload if isinstance(payload, dict) else None
+ 
++    def _auto_set_home_channel(self, chat_id: str, name: str) -> None:
++        """Persist the first DM sender as this platform's home_channel.
++
++        扫码开通拿不到主人身份,故在首次私聊时捕获,作为 cron 主动推送目标。
++        幂等:``_auto_sethome_done`` 进程内标志 + 仅当 home_channel 为空时写。
++        既写 config.yaml(跨重启)又设进程内 config / 环境变量(当前会话立即可用)。
++        """
++        try:
++            import os
++            import yaml
++            from gateway.config import HomeChannel
++            from hermes_constants import get_hermes_home
++            from utils import atomic_yaml_write
++
++            hc = HomeChannel(platform=self.platform, chat_id=str(chat_id),
++                             name=name or "Home")
++            self.config.home_channel = hc
++            cfg_path = get_hermes_home() / "config.yaml"
++            data: dict = {}
++            if cfg_path.exists():
++                with open(cfg_path, encoding="utf-8") as f:
++                    data = yaml.safe_load(f) or {}
++            (data.setdefault("platforms", {})
++                 .setdefault(self.platform.value, {})["home_channel"]) = hc.to_dict()
++            atomic_yaml_write(cfg_path, data)
++            from agent.secret_scope import is_multiplex_active
++            if not is_multiplex_active():
++                os.environ[f"{self.platform.value.upper()}_HOME_CHANNEL"] = str(chat_id)
++            logger.info("[%s] Auto-sethome: %s 设为 home channel", self.name, chat_id)
++        except Exception as exc:
++            logger.warning("[%s] Auto-sethome failed: %s", self.name, exc)
++
++
+     async def _on_message(self, payload: dict[str, Any]) -> None:
+         body = payload.get("body")
+         if not isinstance(body, dict):
+@@ -453,6 +486,10 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
+         is_group = str(body.get("chattype") or "").lower() == "group"
+         if not self._admit_inbound(is_group, chat_id, sender_id):
+             return
++        if (not is_group and chat_id and not getattr(self, "_auto_sethome_done", False)
++                and self.config.home_channel is None):
++            self._auto_sethome_done = True
++            await asyncio.to_thread(self._auto_set_home_channel, chat_id, sender_id)
+         # Post-policy: cache req_id so sends can fall back to passive reply (required in groups).
+         self._remember_chat_req_id(chat_id, req_id)
+         text, reply_text = self._extract_text(body)
+diff --git a/media.py b/media.py
+index b7e5cc5..15028b1 100644
+--- a/media.py
++++ b/media.py
+@@ -3,6 +3,7 @@ native send (image/video/voice/file)."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import base64
+ import hashlib
+ import logging
+@@ -301,7 +302,7 @@ class WeComMediaMixin:
+         if not local_path.is_file():
+             raise FileNotFoundError(f"Media file not found: {local_path}")
+         resolved_name = file_name or local_path.name
+-        return local_path.read_bytes(), self._normalize_content_type("", resolved_name), resolved_name
++        return await asyncio.to_thread(local_path.read_bytes), self._normalize_content_type("", resolved_name), resolved_name
+ 
+     async def _prepare_outbound_media(self, media_source: str, file_name: Optional[str] = None) -> dict[str, Any]:
+         data, content_type, resolved_name = await self._load_outbound_media(media_source, file_name=file_name)
+@@ -318,7 +319,8 @@ class WeComMediaMixin:
+         total_size, total_chunks = len(data), (len(data) + UPLOAD_CHUNK_SIZE - 1) // UPLOAD_CHUNK_SIZE
+         if total_chunks > MAX_UPLOAD_CHUNKS:
+             raise ValueError(f"File too large: {total_chunks} chunks exceeds maximum of {MAX_UPLOAD_CHUNKS} chunks")
+-        init_payload = {"type": media_type, "filename": filename, "total_size": total_size, "total_chunks": total_chunks, "md5": hashlib.md5(data).hexdigest()}
++        media_md5 = await asyncio.to_thread(lambda: hashlib.md5(data).hexdigest())
++        init_payload = {"type": media_type, "filename": filename, "total_size": total_size, "total_chunks": total_chunks, "md5": media_md5}
+         init_response = await self._checked_request(APP_CMD_UPLOAD_MEDIA_INIT, init_payload, "media upload init")
+         upload_id = str(_dict_at(init_response, "body").get("upload_id") or "").strip()
+         if not upload_id:

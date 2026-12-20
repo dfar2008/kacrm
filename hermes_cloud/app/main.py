@@ -23,6 +23,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote as _url_quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, status
@@ -733,7 +734,29 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             except Exception:
                 logger.exception("mail_poller: failed to start")
 
+        # ------------------------------------------------------------------
+        # Agent transcript → Interaction Log. Each profile's postgres agent
+        # store queues its new transcript rows (persistence_pg's outbox
+        # trigger); this loop turns them into ``agent.message`` interactions
+        # (Charter §一原语 ①). Safe with several workers: rows are claimed
+        # with FOR UPDATE SKIP LOCKED.
+        # ------------------------------------------------------------------
+        if _crm_up:
+            _outbox_stop = asyncio.Event()
+            app.state.agent_outbox_stop = _outbox_stop
+            app.state.agent_outbox_task = asyncio.create_task(_run_agent_outbox(app, _outbox_stop))
+
         yield
+
+        _outbox_stop = getattr(app.state, "agent_outbox_stop", None)
+        _outbox_task = getattr(app.state, "agent_outbox_task", None)
+        if _outbox_stop is not None:
+            _outbox_stop.set()
+        if _outbox_task is not None:
+            try:
+                await asyncio.wait_for(_outbox_task, timeout=5.0)
+            except Exception:
+                pass
 
         # Mail poller shutdown
         _imap_stop = getattr(app.state, "mail_poller_stop", None)
@@ -750,6 +773,44 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # removed; nothing to drain on shutdown.
         await profile_manager.shutdown()
         await http_client.aclose()
+
+    def _drain_agent_outbox_once(app: FastAPI) -> int:
+        from hermes.crm.db import db_session as _db_session
+        from hermes_cloud.app import agent_store
+        from hermes_cloud.app.interactions.emitter import emit as _emit
+
+        hermes_home = Path(cfg.hermes_home_root) if cfg.hermes_home_root else Path.home() / ".hermes"
+        profiles_root = hermes_home / "profiles"
+        owners: dict[str, Optional[str]] = {}
+        store = getattr(app.state, "profile_store", None)
+
+        def _owner_of(profile_id: str) -> Optional[str]:
+            if profile_id not in owners:
+                try:
+                    profile = store.get_profile(profile_id) if store is not None else None
+                except Exception:
+                    profile = None
+                owners[profile_id] = str(profile.user_id) if profile is not None else None
+            return owners[profile_id]
+
+        with _db_session() as db:
+            schema_profiles = agent_store.schema_profiles(db, profiles_root)
+            return agent_store.drain_outbox(db, owner_of=_owner_of, emit=_emit,
+                                            profile_of_schema=schema_profiles.get)
+
+    async def _run_agent_outbox(app: FastAPI, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                taken = await asyncio.to_thread(_drain_agent_outbox_once, app)
+            except Exception:
+                logger.exception("agent_outbox: drain failed")
+                taken = 0
+            if taken:
+                continue  # more may be queued
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
 
     def _apply_hermes_patches_or_raise(cfg: AppConfig) -> None:
         if _os.environ.get("HERMES_CLOUD_SKIP_PATCHES") == "1":
@@ -1077,9 +1138,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         override headers needed, keeping the hermes gateway unmodified.
 
         Charter v2 §定律 4 — propagate the cloud user_id via
-        X-Hermes-Cloud-User-Id so hermes can stamp agent_sessions
-        correctly (patch 38 binds the header to SESSION_USER_ID
-        ContextVar; agent_session_pg.create_session reads it).
+        X-Hermes-Cloud-User-Id; the gateway binds it to the SESSION_USER_ID
+        ContextVar for the turn's CRM identity. Session ownership itself
+        follows the profile: each profile's state lives in its own postgres
+        schema (hermes_cloud/app/agent_store.py).
         """
         headers: dict[str, str] = {
             "Authorization": f"Bearer {cfg.internal_key}",
@@ -1160,11 +1222,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         resp_conv_id = resp.headers.get("X-Conversation-Id", "")
         if resp_conv_id:
             out_headers["X-Conversation-Id"] = resp_conv_id
-            # Charter v2 §定律 4 — session registration happens inside
-            # the hermes subprocess via agent_session_pg.create_session,
-            # which reads X-Hermes-Cloud-User-Id (patch 38) to set
-            # user_id correctly. No parallel cloud-side session_store
-            # write needed.
+            # Charter v2 §定律 4 — the session is registered inside the
+            # hermes gateway, in the profile's postgres schema; no parallel
+            # cloud-side session_store write needed.
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -1290,8 +1350,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         final_conv_id = upstream.headers.get("X-Hermes-Session-Id", "") or upstream.headers.get("X-Conversation-Id", "") or conv_id or f"conv_{uuid.uuid4().hex[:16]}"
 
         # Session tracking (non-blocking)
-        # Charter v2 §定律 4 — agent_session_pg.create_session writes
-        # the row inside hermes; no cloud-side parallel registry.
+        # Charter v2 §定律 4 — the gateway writes the session to the
+        # profile's postgres schema; no cloud-side parallel registry.
 
         # Accumulate SSE chunks only for chat-completions; other streaming
         # paths are not a training-signal shape.
@@ -2354,278 +2414,205 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             )
         return Response(status_code=204)
 
+    def _profiles_root() -> Path:
+        hermes_home = Path(cfg.hermes_home_root) if cfg.hermes_home_root else Path.home() / ".hermes"
+        return hermes_home / "profiles"
+
+    def _user_store_schemas(db, uid_int: int) -> dict[str, str]:
+        """``{profile_id: schema}`` of the caller's profiles that keep a postgres store."""
+        from hermes_cloud.app import agent_store
+        store = getattr(app.state, "profile_store", None)
+        if store is None:
+            return {}
+        profile_ids = [p.id for p in store.list_profiles(user_id=str(uid_int), include_inactive=True)]
+        return agent_store.profile_schemas(db, _profiles_root(), profile_ids)
+
+    def _session_owner_profile(uid_int: int, conv_id: str) -> Optional[str]:
+        """The caller's profile whose store holds ``conv_id``; None when no profile of theirs does."""
+        from hermes.crm.db import db_session as _db_session
+        from hermes_cloud.app import agent_store
+        with _db_session() as db:
+            return agent_store.find_session_profile(db, _user_store_schemas(db, uid_int), conv_id)
+
+    async def _gateway_session_call(user_id: str, profile_id: str, method: str, path: str,
+                                    *, json_body: Any = None, query: str = ""):
+        """One request to the profile gateway's session API (``/api/sessions...``), which owns the store's rules
+        (title uniqueness, the delete fence and routing cleanup, the display projection)."""
+        port = await app.state.profile_manager.ensure_running(profile_id, user_id=user_id)
+        app.state.profile_manager.touch(profile_id)
+        url = f"http://127.0.0.1:{port}{app.state.profile_manager.mux_path_prefix(profile_id)}{path}"
+        if query:
+            url = f"{url}?{query}"
+        headers = _build_hermes_headers(user_id)
+        headers["Content-Type"] = "application/json"
+        content = None if json_body is None else json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+        return await app.state.http_client.request(method, url, headers=headers, content=content)
+
+    def _caller_uid(request: Request) -> tuple[str, Optional[int]]:
+        user_id = require_bearer_auth(request, cfg)
+        return user_id, (int(user_id) if str(user_id).isdigit() else None)
+
     @app.get("/api/sessions")
     def list_sessions(request: Request):
-        """Charter v2 §定律 4 — single source of truth: agent_sessions.
-
-        Every conversational entry point (chatbox / copilot / decisions
-        / dashboards / TUI / 飞书 / 微信 / cron) flows through the
-        per-profile hermes subprocess and writes here. With hermes
-        patch 38 + cloud's binding lookup in agent_session_pg, the
-        user_id column is correctly populated for all surfaces; the
-        inbox query is now one SELECT, no cloud-side parallel registry.
-        """
-        user_id = require_bearer_auth(request, cfg)
-        include_hidden = (
-            (request.query_params.get("include_hidden") or "").strip()
-            in ("1", "true", "yes")
-        )
-        try:
-            uid_int = int(user_id) if str(user_id).isdigit() else None
-        except Exception:
-            uid_int = None
+        """The caller's inbox across their profiles' agent stores (Hermes v1.0 persistence, one postgres schema
+        per profile; see ``agent_store``). Every conversational surface (chatbox / copilot / decisions /
+        dashboards / TUI / IM channels) runs in a profile of the caller, so a profile's store holds only that
+        user's conversations."""
+        user_id, uid_int = _caller_uid(request)
+        include_hidden = (request.query_params.get("include_hidden") or "").strip() in ("1", "true", "yes")
         if uid_int is None:
             return JSONResponse({"data": []})
 
-        whitelist = list(_INBOX_SOURCE_WHITELIST)
-        # B2: every IM-originated agent_session is stamped with the
-        # canonical cloud user_id at creation (see agent_session_pg.py),
-        # so a plain user_id match is sufficient — no binding lookup.
-
         from hermes.crm.db import db_session as _db_session
+        from hermes_cloud.app import agent_store
         try:
             with _db_session() as db:
-                rows = db.fetchall(
-                    """
-                    SELECT
-                        asn.id                   AS conversation_id,
-                        asn.source               AS source,
-                        asn.user_id              AS raw_user_id,
-                        to_timestamp(asn.started_at) AS started_at,
-                        -- Last ACTIVITY, not creation/end bookkeeping:
-                        -- IM sessions are chat-keyed and live for months
-                        -- (a June feishu DM session gets today's turns
-                        -- appended). COALESCE(ended_at, started_at) showed
-                        -- such a session as months old and the started_at
-                        -- sort buried it — 张可/wangz 2026-08-16 实测:飞书
-                        -- 当天对话在 SPA 收件箱里完全找不到。
-                        to_timestamp(COALESCE(last_msg.ts, asn.ended_at,
-                                              asn.started_at))
-                                                 AS last_active_at,
-                        asn.message_count        AS message_count,
-                        asn.chat_name            AS chat_name,
-                        asn.thread_id            AS thread_id,
-                        first_user_msg.content   AS first_user_content,
-                        last_msg.content         AS last_content
-                      FROM agent_sessions asn
-                      LEFT JOIN LATERAL (
-                          SELECT content FROM agent_messages
-                           WHERE session_id = asn.id AND role = 'user'
-                             -- Timeline bookkeeping rows (display_kind set:
-                             -- hidden compaction carriers, model_switch, …)
-                             -- are durable role='user' rows but no client
-                             -- counts them as user turns — keep them out of
-                             -- the derived title (mirrors upstream
-                             -- list_recent_user_messages).
-                             AND (display_kind IS NULL OR display_kind = '')
-                           ORDER BY timestamp ASC LIMIT 1
-                      ) first_user_msg ON true
-                      LEFT JOIN LATERAL (
-                          SELECT content, timestamp AS ts FROM agent_messages
-                           WHERE session_id = asn.id
-                             AND role IN ('user','assistant')
-                             AND content IS NOT NULL AND content <> ''
-                             AND (display_kind IS NULL OR display_kind = '')
-                           ORDER BY timestamp DESC LIMIT 1
-                      ) last_msg ON true
-                     WHERE asn.user_id = %s
-                       AND asn.source = ANY(%s)
-                       -- Charter v2 §定律 4 — utility/cron sessions
-                       -- (run_utility_skill prefix, daily_brief jobs,
-                       -- generators) are system-driven, not user
-                       -- conversations. Keep them out of the inbox.
-                       AND asn.id NOT LIKE 'utility-%%'
-                       AND asn.id NOT LIKE 'daily_brief-%%'
-                       AND asn.id NOT LIKE 'record_question-%%'
-                       AND asn.id NOT LIKE 'brief_generator-%%'
-                       AND asn.id NOT LIKE 'question_generator-%%'
-                     ORDER BY COALESCE(last_msg.ts, asn.ended_at,
-                                       asn.started_at) DESC
-                     LIMIT 200
-                    """,
-                    (str(uid_int), whitelist),
-                ) or []
+                rows = agent_store.list_inbox(
+                    db, _user_store_schemas(db, uid_int), sources=sorted(_INBOX_SOURCE_WHITELIST),
+                    include_archived=include_hidden, limit=200,
+                )
         except Exception as exc:
-            logger.warning(
-                "list_sessions failed user=%s err=%r", user_id, exc,
-            )
+            logger.warning("list_sessions failed user=%s err=%r", user_id, exc)
             return JSONResponse({"data": []})
 
         data = []
         for r in rows:
-            sid = str(r["conversation_id"])
-            source = _normalize_session_source(str(r["source"] or ""))
-            la = r["last_active_at"]
-            sa = r["started_at"]
-            # Title: prefer the explicit chat_name (set by the user
-            # via PATCH or by IM platform metadata), else derive from
-            # the first user message so wechat/feishu sessions show
-            # the contact's opening line instead of "New conversation".
-            title = (r.get("chat_name") or "").strip()
+            source = _normalize_session_source(str(r.get("source") or ""))
+            # Title: the session's own title (the user's rename, or the agent's auto-title), else the
+            # opening user line so IM sessions show the contact's first message.
+            title = (r.get("title") or "").strip()
             if not title:
                 first_msg = (r.get("first_user_content") or "").strip()
                 if first_msg:
                     title = first_msg[:60]
             if not title:
                 title = _DEFAULT_TITLE
-            # Preview: the latest non-empty message text.
-            preview = (r.get("last_content") or "").strip()[:200]
+            ts = r.get("last_active_ts")
+            updated = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).isoformat() if ts is not None else None
             data.append({
-                "id": sid,
+                "id": str(r["id"]),
                 "title": title,
-                "preview": preview,
-                "updated_at": la.isoformat() if la else (sa.isoformat() if sa else None),
+                "preview": (r.get("last_content") or "").strip()[:200],
+                "updated_at": updated,
                 "source": source,
                 "platform": source,
                 "message_count": int(r.get("message_count") or 0),
-                "hidden_at": None,  # archival not supported on agent_sessions yet
+                "hidden_at": updated if int(r.get("archived") or 0) else None,
+                "pinned": bool(int(r.get("pinned") or 0)),
+                "profile_id": r.get("profile_id"),
             })
         return JSONResponse({"data": data})
 
     @app.patch("/api/sessions/{conv_id}", include_in_schema=False)
     async def patch_session(conv_id: str, request: Request):
-        """Rename a session's chat title. Operates on agent_sessions
-        directly (the single source of truth in charter v2 §定律 4)."""
-        user_id = require_bearer_auth(request, cfg)
+        """Rename a session: the owning profile's gateway sets the store's title."""
+        user_id, uid_int = _caller_uid(request)
         body = await request.json()
         new_title = (body.get("title") or "").strip()
         if not new_title:
             return JSONResponse({"ok": True})
-        try:
-            uid_int = int(user_id) if str(user_id).isdigit() else None
-        except Exception:
-            uid_int = None
         if uid_int is None:
             return JSONResponse({"error": "not found"}, status_code=404)
         try:
-            from hermes.crm.db import db_session as _db_session
-            with _db_session() as db:
-                row = db.fetchone(
-                    "SELECT user_id FROM agent_sessions WHERE id = %s",
-                    (conv_id,),
-                )
-                if row is None or str(row.get("user_id")) != str(uid_int):
-                    return JSONResponse({"error": "not found"}, status_code=404)
-                db.execute(
-                    "UPDATE agent_sessions SET chat_name = %s WHERE id = %s",
-                    (new_title[:255], conv_id),
-                )
+            profile_id = await asyncio.to_thread(_session_owner_profile, uid_int, conv_id)
+            if profile_id is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            resp = await _gateway_session_call(user_id, profile_id, "PATCH", f"/api/sessions/{_url_quote(conv_id, safe='')}",
+                                               json_body={"title": new_title[:255]})
         except Exception as exc:
             logger.warning("patch_session failed sid=%s err=%r", conv_id, exc)
             return JSONResponse({"error": "patch failed"}, status_code=500)
+        if resp.status_code == 404:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if resp.status_code == 400:
+            # A title another session of the profile already holds, or one the store refuses.
+            try:
+                message = resp.json().get("error", {}).get("message")
+            except Exception:
+                message = None
+            return JSONResponse({"error": message or "invalid title"}, status_code=400)
+        if resp.status_code >= 300:
+            logger.warning("patch_session gateway status=%s sid=%s", resp.status_code, conv_id)
+            return JSONResponse({"error": "patch failed"}, status_code=502)
         return JSONResponse({"ok": True})
 
     @app.delete("/api/sessions/{conv_id}", include_in_schema=False)
-    def delete_session(conv_id: str, request: Request):
-        """Hard-delete a session. Cascades to agent_messages."""
-        user_id = require_bearer_auth(request, cfg)
-        try:
-            uid_int = int(user_id) if str(user_id).isdigit() else None
-        except Exception:
-            uid_int = None
+    async def delete_session(conv_id: str, request: Request):
+        """Delete a session through the owning profile's gateway (its transcript, the delete fence that keeps
+        an IM chat from resurrecting it, and the channel routing entry)."""
+        user_id, uid_int = _caller_uid(request)
         if uid_int is None:
             return JSONResponse({"error": "not found"}, status_code=404)
         try:
-            from hermes.crm.db import db_session as _db_session
-            with _db_session() as db:
-                row = db.fetchone(
-                    "SELECT user_id FROM agent_sessions WHERE id = %s",
-                    (conv_id,),
-                )
-                if row is None or str(row.get("user_id")) != str(uid_int):
-                    return JSONResponse({"error": "not found"}, status_code=404)
-                db.execute(
-                    "DELETE FROM agent_messages WHERE session_id = %s",
-                    (conv_id,),
-                )
-                db.execute(
-                    "DELETE FROM agent_sessions WHERE id = %s",
-                    (conv_id,),
-                )
+            profile_id = await asyncio.to_thread(_session_owner_profile, uid_int, conv_id)
+            if profile_id is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            resp = await _gateway_session_call(user_id, profile_id, "DELETE", f"/api/sessions/{_url_quote(conv_id, safe='')}")
         except Exception as exc:
             logger.warning("delete_session failed sid=%s err=%r", conv_id, exc)
             return JSONResponse({"error": "delete failed"}, status_code=500)
+        if resp.status_code == 404:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if resp.status_code == 409:
+            return JSONResponse({"error": "a turn is running in this session"}, status_code=409)
+        if resp.status_code >= 300:
+            logger.warning("delete_session gateway status=%s sid=%s", resp.status_code, conv_id)
+            return JSONResponse({"error": "delete failed"}, status_code=502)
         return JSONResponse({"ok": True})
 
     @app.get("/api/sessions/{conv_id}/messages", include_in_schema=False)
     async def get_session_messages(conv_id: str, request: Request):
-        """Return all messages for a session.
-
-        Tries three sources in order — historical sessions ended up in
-        different stores depending on when they were created:
-
-        1. **PG ``agent_messages``** — sessions touched after PgSessionDB
-           was wired (commit 98694bc, 2026-05-03+). Source of truth for
-           anything new.
-        2. **hermes profile ``state.db``** (sqlite) — sessions handled by
-           the per-profile gateway between v0.6 and 98694bc. ``messages``
-           table mirrors agent_messages columns.
-        3. **JSON session file** ``~/.hermes/profiles/<pid>/sessions/
-           session_<conv_id>.json`` — earliest archive shape for
-           web-mo*/api-* sessions. Bare list of dicts under "messages"
-           or "history".
-
-        Each fallback returns identical ``{role, content, timestamp,
-        tool_calls?, tool_call_id?, tool_name?, reasoning?,
-        reasoning_details?, finish_reason?}`` shape so SPA renders
-        the same regardless of source.
-        """
-        user_id = require_bearer_auth(request, cfg)
-        # Charter v2 §简化原则: profile_id == user_id (slug, not numeric).
-        # Fallback to user_id when X-Profile-Id header is absent.
-        profile_id = (request.headers.get("X-Profile-Id") or "").strip() or str(user_id or "")
-
-        # 1) PG agent_messages
+        """A session's transcript as the owning profile's gateway projects it for display (compacted turns
+        included, bookkeeping rows hidden), oldest first, with KaCRM's per-turn timing (``turn_meta``) on the
+        assistant rows that ended a turn."""
+        user_id, uid_int = _caller_uid(request)
+        if uid_int is None:
+            return JSONResponse({"data": []})
         try:
-            from hermes.crm.db import db_session
-            with db_session() as db:
-                rows = db.fetchall(
-                    """
-                    SELECT id, role, content, tool_call_id, tool_calls,
-                           tool_name, timestamp, finish_reason, reasoning,
-                           reasoning_details, duration_ms, turn_meta,
-                           display_kind, display_metadata
-                      FROM agent_messages
-                     WHERE session_id = %s
-                       -- v0.20 display projection (#80622): 'hidden' rows are
-                       -- presentation-suppressed transcript bookkeeping
-                       -- (compaction-summary carriers, interrupt scaffolds).
-                       -- Upstream clients get the flag and drop the row; the
-                       -- SPA has no such filter, so drop server-side or a
-                       -- summary carrier renders as a real user message.
-                       AND (display_kind IS DISTINCT FROM 'hidden')
-                     ORDER BY timestamp, id
-                    """,
-                    (str(conv_id),),
-                ) or []
-            if rows:
-                msgs = []
-                for r in rows:
-                    msg = {
-                        "id": r.get("id"),
-                        "session_id": str(conv_id),
-                        "role": r.get("role"),
-                        "content": r.get("content"),
-                        "timestamp": r.get("timestamp"),
-                    }
-                    for k in ("tool_calls", "tool_call_id", "tool_name",
-                              "reasoning", "reasoning_details", "finish_reason",
-                              "duration_ms", "turn_meta",
-                              # Non-hidden bookkeeping kinds (model_switch,
-                              # auto_continue, …) ride along so the SPA can
-                              # demote/badge them like the desktop does.
-                              "display_kind", "display_metadata"):
-                        val = r.get(k)
-                        if val is not None:
-                            msg[k] = val
-                    msgs.append(msg)
-                return JSONResponse({"data": msgs, "source": "agent_messages"})
+            profile_id = await asyncio.to_thread(_session_owner_profile, uid_int, conv_id)
         except Exception:
-            logger.exception("get_session_messages_pg_failed conv=%s", conv_id)
+            logger.exception("get_session_messages owner lookup failed conv=%s", conv_id)
+            return JSONResponse({"data": []})
+        if profile_id is None:
+            return JSONResponse({"data": []})
+        try:
+            resp = await _gateway_session_call(
+                user_id, profile_id, "GET", f"/api/sessions/{_url_quote(conv_id, safe='')}/messages",
+                query="include_compacted=true&order=oldest&limit=500")
+            if resp.status_code != 200:
+                logger.warning("get_session_messages gateway status=%s conv=%s", resp.status_code, conv_id)
+                return JSONResponse({"data": []})
+            payload = resp.json()
+        except Exception:
+            logger.exception("get_session_messages failed conv=%s", conv_id)
+            return JSONResponse({"data": []})
 
-        # No PG row → empty. Charter v2 dev phase: agent_messages
-        # is the single source; legacy sqlite + JSON fallbacks dropped.
-        return JSONResponse({"data": []})
+        rows = [m for m in (payload.get("data") or []) if isinstance(m, dict)]
+        session_ids = sorted({str(m.get("session_id") or conv_id) for m in rows} | {str(conv_id)})
+        try:
+            from hermes.crm.db import db_session as _db_session
+            from hermes_cloud.app import agent_store
+            with _db_session() as db:
+                schema = _user_store_schemas(db, uid_int).get(profile_id)
+                metas = agent_store.turn_meta_for(db, schema, session_ids) if schema else {}
+        except Exception:
+            logger.debug("turn_meta lookup failed conv=%s", conv_id, exc_info=True)
+            metas = {}
+        msgs = []
+        for m in rows:
+            if m.get("display_kind") == "hidden":
+                continue
+            msg = {"id": m.get("id"), "session_id": str(conv_id), "role": m.get("role"),
+                   "content": m.get("content"), "timestamp": m.get("timestamp")}
+            for k in ("tool_calls", "tool_call_id", "tool_name", "reasoning", "reasoning_details",
+                      "finish_reason", "display_kind", "display_metadata"):
+                if m.get(k) is not None:
+                    msg[k] = m[k]
+            meta = metas.get(m.get("id")) if isinstance(m.get("id"), int) else None
+            if meta is not None:
+                msg["turn_meta"] = meta
+            msgs.append(msg)
+        return JSONResponse({"data": msgs, "source": "agent_store"})
 
     @app.get("/api/search", include_in_schema=False)
     async def search_sessions(q: str, request: Request, limit: int = 20):
@@ -4195,6 +4182,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         import secrets
         return secrets.token_urlsafe(16)
 
+    def _channel_plugin(name: str, submodule: str):
+        """A module of KaCRM's patched channel plugin (Hermes v1.0 moved channels out of core)."""
+        from hermes_cloud.app.hermes_plugin_sync import import_plugin_module
+        return import_plugin_module(name, submodule, app.state.profile_manager._hermes_home)
+
     @app.post("/api/profiles/{profile_id}/channels/{channel}/qr/start")
     async def qr_start_endpoint(
         profile_id: str, channel: str, request: Request,
@@ -4228,7 +4220,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         session_id = _gen_qr_session_id()
 
         if channel == "feishu":
-            from plugins.platforms.feishu.adapter import qr_start as _feishu_qr_start
+            _feishu_qr_start = _channel_plugin("feishu", "adapter").qr_start
             body = await _parse_json_body(request) if (
                 request.headers.get("content-length", "0") != "0"
             ) else {}
@@ -4262,7 +4254,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             }
 
         if channel == "weixin":
-            from gateway.platforms.weixin import qr_start_async as _weixin_qr_start
+            _weixin_qr_start = _channel_plugin("weixin", "adapter").qr_start_async
             try:
                 started = await _weixin_qr_start()
             except Exception as exc:
@@ -4289,7 +4281,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             }
 
         if channel == "dingtalk":
-            from hermes_cli.dingtalk_auth import begin_registration
+            begin_registration = _channel_plugin("dingtalk", "dingtalk_auth").begin_registration
             try:
                 reg = begin_registration()
             except Exception as exc:
@@ -4389,13 +4381,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"status": "expired"}
 
         if channel == "feishu":
-            from plugins.platforms.feishu.adapter import qr_poll_once as _feishu_poll
+            _feishu_poll = _channel_plugin("feishu", "adapter").qr_poll_once
             result = _feishu_poll(sess["device_code"], domain=sess["domain"])
             # Update domain if Lark auto-detected mid-flow
             if result.get("domain") and result["domain"] != sess["domain"]:
                 sess["domain"] = result["domain"]
         elif channel == "weixin":
-            from gateway.platforms.weixin import qr_poll_once_async as _weixin_poll
+            _weixin_poll = _channel_plugin("weixin", "adapter").qr_poll_once_async
             result = await _weixin_poll(
                 sess["qrcode"], base_url=sess["base_url"],
                 hermes_home=None,  # cloud writes via config.yaml, not env
@@ -4406,7 +4398,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 sess["base_url"] = result["base_url"]
                 return {"status": "pending"}
         elif channel == "dingtalk":
-            from hermes_cli.dingtalk_auth import poll_registration, RegistrationError
+            _dingtalk_auth = _channel_plugin("dingtalk", "dingtalk_auth")
+            poll_registration, RegistrationError = _dingtalk_auth.poll_registration, _dingtalk_auth.RegistrationError
             # poll_registration is a blocking (requests) call with a 15s
             # connect timeout — run it off the event loop so a slow / timing-
             # out DingTalk poll doesn't freeze the whole server. Transient

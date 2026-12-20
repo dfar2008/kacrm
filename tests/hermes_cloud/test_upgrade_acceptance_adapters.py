@@ -7,24 +7,36 @@ hook silently gets left behind — and the break only shows up when a real user
 on that channel hits it. These tests assert every adapter the cloud ships still
 imports and still exposes the outbound contract, so a future re-home can't drop
 one unnoticed.
+
+v1.0 moved feishu/weixin/dingtalk/wecom out of core into catalog plugins; KaCRM
+vendors and patches them (hermes-plugins/, hermes-plugin-patches/) and the cloud
+loads them as ``kacrm_channel_plugins.<name>.adapter``.
 """
 
 from __future__ import annotations
 
 import importlib
 import inspect
+import tempfile
+from pathlib import Path
 
 import pytest
 
+from hermes_cloud.app.hermes_plugin_sync import import_plugin_module
+
+_PLUGIN_HOME = Path(tempfile.mkdtemp(prefix="kacrm-plugin-test-"))
+for _name in ("feishu", "dingtalk", "wecom", "weixin"):
+    import_plugin_module(_name, "adapter", _PLUGIN_HOME)
+
 # (import_path, class_name) for every channel the cloud drives.
 _ADAPTERS = [
-    ("plugins.platforms.feishu.adapter", "FeishuAdapter"),
-    ("plugins.platforms.dingtalk.adapter", "DingTalkAdapter"),
-    ("plugins.platforms.wecom.adapter", "WecomAdapter"),
+    ("kacrm_channel_plugins.feishu.adapter", "FeishuAdapter"),
+    ("kacrm_channel_plugins.dingtalk.adapter", "DingTalkAdapter"),
+    ("kacrm_channel_plugins.wecom.adapter", "WeComAdapter"),
     ("plugins.platforms.email.adapter", "EmailAdapter"),
     ("plugins.platforms.telegram.adapter", "TelegramAdapter"),
     ("plugins.platforms.discord.adapter", "DiscordAdapter"),
-    ("gateway.platforms.weixin", "WeixinAdapter"),
+    ("kacrm_channel_plugins.weixin.adapter", "WeixinAdapter"),
 ]
 
 

@@ -37,6 +37,10 @@ COPY pyproject.toml LICENSE LICENSING.md ./
 COPY hermes_cloud/ ./hermes_cloud/
 COPY hermes/ ./hermes/
 COPY hermes-patches/ ./hermes-patches/
+# Hermes v1.0 channel plugins (Feishu, Weixin, DingTalk, WeCom), installed into
+# each profile home at spawn by hermes_cloud/app/hermes_plugin_sync.py.
+COPY hermes-plugins/ ./hermes-plugins/
+COPY hermes-plugin-patches/ ./hermes-plugin-patches/
 COPY alembic/ ./alembic/
 COPY alembic.ini hermes_prefork.py ./
 COPY deploy/container/kacrm_prepare_hermes.py deploy/container/kacrm-agent-requirements.txt ./deploy/container/

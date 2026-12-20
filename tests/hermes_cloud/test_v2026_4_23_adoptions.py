@@ -101,15 +101,12 @@ def test_alembic_0034_adds_chat_metadata_columns():
 # ---------------------------------------------------------------------------
 
 
-def test_celery_beat_schedule_includes_retention_task():
-    """``agent_messages_retention`` must be wired as a daily beat task
-    so retention actually runs in production."""
+def test_celery_beat_schedule_no_longer_runs_retention():
+    """Retention runs in each profile gateway since Hermes v1.0 (``sessions.auto_prune``); the beat entry that
+    pruned the shared ``agent_sessions`` table is gone."""
     from hermes_cloud.app import celery_app
     schedule = celery_app.app.conf.beat_schedule
-    assert "agent-messages-retention-daily" in schedule
-    entry = schedule["agent-messages-retention-daily"]
-    assert entry["task"] == \
-        "hermes_cloud.app.celery_app.agent_messages_retention"
+    assert "agent-messages-retention-daily" not in schedule
 
 
 def test_retention_task_registered():

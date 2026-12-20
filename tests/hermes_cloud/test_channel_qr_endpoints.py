@@ -18,9 +18,14 @@ from fastapi.testclient import TestClient
 from hermes_cloud.app.config import AppConfig
 from hermes_cloud.app.main import create_app
 
-# Pre-import the hermes adapter modules so mock.patch can locate them.
-import plugins.platforms.feishu.adapter  # noqa: F401
-import gateway.platforms.weixin  # noqa: F401
+# Hermes v1.0 moved the channel adapters into plugins; KaCRM loads its patched
+# copies as ``kacrm_channel_plugins.<name>.<module>`` (hermes_plugin_sync).
+# Pre-load them so mock.patch can locate them.
+import tempfile as _tempfile
+from hermes_cloud.app.hermes_plugin_sync import import_plugin_module as _import_plugin_module
+_PLUGIN_HOME = Path(_tempfile.mkdtemp(prefix="kacrm-plugin-test-"))
+_import_plugin_module("feishu", "adapter", _PLUGIN_HOME)
+_import_plugin_module("weixin", "adapter", _PLUGIN_HOME)
 
 
 @dataclass
@@ -71,6 +76,7 @@ def client(tmp_path: Path):
         _FakeProfile(id="p-a", user_id="user-a"),
     ])
     pm = MagicMock()
+    pm._hermes_home = _PLUGIN_HOME  # the QR endpoints install the channel plugin into the cloud home
     pm.restart_profile = AsyncMock(return_value=9100)
     app.state.profile_manager = pm
     return TestClient(app)
@@ -103,7 +109,7 @@ def test_qr_start_unknown_channel_returns_404(client):
 
 
 def test_qr_start_feishu_returns_session_id_and_qr_url(client):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         mock_start.return_value = {
             "device_code": "dc_abc",
             "qr_url": "https://applink.feishu.cn/code/abc?from=hermes",
@@ -124,7 +130,7 @@ def test_qr_start_feishu_returns_session_id_and_qr_url(client):
 
 
 def test_qr_start_feishu_respects_domain_override(client):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         mock_start.return_value = {
             "device_code": "dc_x", "qr_url": "https://lark.x/y",
             "user_code": "u", "interval": 5, "expire_in": 600,
@@ -140,7 +146,7 @@ def test_qr_start_feishu_respects_domain_override(client):
 
 
 def test_qr_start_weixin_returns_qrcode_url(client):
-    with patch("gateway.platforms.weixin.qr_start_async") as mock_start:
+    with patch("kacrm_channel_plugins.weixin.adapter.qr_start_async") as mock_start:
         mock_start.return_value = {
             "qrcode": "hexabc",
             "qrcode_url": "https://wxapi.weixin.qq.com/qr/hexabc",
@@ -157,7 +163,7 @@ def test_qr_start_weixin_returns_qrcode_url(client):
 
 
 def test_qr_start_propagates_hermes_failure_as_502(client):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         mock_start.side_effect = RuntimeError("client_secret not supported")
         resp = client.post(
             "/api/profiles/p-a/channels/feishu/qr/start",
@@ -199,9 +205,9 @@ def test_qr_poll_unknown_session_returns_404(client):
 
 
 def test_qr_poll_pending_returns_pending(client):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
-    with patch("plugins.platforms.feishu.adapter.qr_poll_once") as mock_poll:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_poll_once") as mock_poll:
         mock_poll.return_value = {"status": "pending"}
         resp = client.get(
             "/api/profiles/p-a/channels/feishu/qr/poll",
@@ -213,9 +219,9 @@ def test_qr_poll_pending_returns_pending(client):
 
 
 def test_qr_poll_completed_writes_config_yaml(client, tmp_path):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
-    with patch("plugins.platforms.feishu.adapter.qr_poll_once") as mock_poll:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_poll_once") as mock_poll:
         mock_poll.return_value = {
             "status": "completed",
             "creds": {
@@ -252,9 +258,9 @@ def test_qr_poll_completed_writes_config_yaml(client, tmp_path):
 def test_qr_poll_completed_restarts_profile(client):
     """On QR completion the creds land in config.yaml and the profile
     restarts so hermes' native FeishuAdapter connects the new bot."""
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
-    with patch("plugins.platforms.feishu.adapter.qr_poll_once") as mock_poll:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_poll_once") as mock_poll:
         mock_poll.return_value = {
             "status": "completed",
             "creds": {"app_id": "x", "app_secret": "y", "domain": "feishu"},
@@ -274,9 +280,9 @@ def test_qr_poll_denied_replays_then_clears(client):
     setInterval must not get a misleading 404 while clearTimers()
     propagates. After the window the session is dropped."""
     import time as _time
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
-    with patch("plugins.platforms.feishu.adapter.qr_poll_once") as mock_poll:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_poll_once") as mock_poll:
         mock_poll.return_value = {"status": "denied"}
         resp = client.get(
             "/api/profiles/p-a/channels/feishu/qr/poll",
@@ -310,9 +316,9 @@ def test_qr_poll_denied_replays_then_clears(client):
 
 
 def test_qr_poll_expired_clears_session(client):
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
-    with patch("plugins.platforms.feishu.adapter.qr_poll_once") as mock_poll:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_poll_once") as mock_poll:
         mock_poll.return_value = {"status": "expired"}
         resp = client.get(
             "/api/profiles/p-a/channels/feishu/qr/poll",
@@ -325,7 +331,7 @@ def test_qr_poll_expired_clears_session(client):
 def test_qr_poll_session_mismatch_returns_403(client):
     """Trying to poll a feishu session against the weixin URL returns
     403 — prevents accidental session hijacking via URL guessing."""
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
     resp = client.get(
         "/api/profiles/p-a/channels/weixin/qr/poll",
@@ -339,7 +345,7 @@ def test_qr_poll_session_ttl_expires(client):
     """After expires_at passes, poll returns 'expired' and drops the
     session even if hermes' poll says 'pending'."""
     import time as _time
-    with patch("plugins.platforms.feishu.adapter.qr_start") as mock_start:
+    with patch("kacrm_channel_plugins.feishu.adapter.qr_start") as mock_start:
         sid = _start_feishu_session(client, mock_start)
     # Force the session to be expired
     client.app.state.qr_sessions[sid]["expires_at"] = _time.time() - 1
@@ -354,7 +360,7 @@ def test_qr_poll_session_ttl_expires(client):
 def test_qr_poll_weixin_redirect_updates_base_url(client):
     """iLink mid-flow redirect must update the session's base_url so
     subsequent polls hit the new shard host."""
-    with patch("gateway.platforms.weixin.qr_start_async") as mock_start:
+    with patch("kacrm_channel_plugins.weixin.adapter.qr_start_async") as mock_start:
         mock_start.return_value = {
             "qrcode": "hexabc",
             "qrcode_url": "https://wxapi.weixin.qq.com/qr/hexabc",
@@ -367,7 +373,7 @@ def test_qr_poll_weixin_redirect_updates_base_url(client):
         )
     sid = resp.json()["session_id"]
 
-    with patch("gateway.platforms.weixin.qr_poll_once_async") as mock_poll:
+    with patch("kacrm_channel_plugins.weixin.adapter.qr_poll_once_async") as mock_poll:
         mock_poll.return_value = {
             "status": "redirect",
             "base_url": "https://ilinkai-bj.weixin.qq.com",

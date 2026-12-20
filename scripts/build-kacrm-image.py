@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {"Dockerfile", ".dockerignore", "pyproject.toml", "LICENSE", "LICENSING.md",
               "alembic.ini", "hermes_prefork.py"}
-SOURCE_DIRS = {"hermes_cloud", "alembic", "frontend", "hermes-patches"}
+SOURCE_DIRS = {"hermes_cloud", "alembic", "frontend", "hermes-patches", "hermes-plugins", "hermes-plugin-patches"}
 EXCLUDED = {".git", ".venv", "__pycache__", "node_modules", "dist", "logs", ".npmrc"}
 HERMES_EXCLUDED = {"tests", "website", "apps", "evals", "contributors", "optional-skills",
                    ".github", ".claude", ".codex"}

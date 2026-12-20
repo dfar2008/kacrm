@@ -1,0 +1,55 @@
+diff --git a/adapter.py b/adapter.py
+index b10bfd0..9236ff7 100644
+--- a/adapter.py
++++ b/adapter.py
+@@ -476,6 +476,39 @@ class DingTalkAdapter(BasePlatformAdapter):
+             await self._send_emotion(msg_id, conversation_id, t("platform.dingtalk.emotion.done"), recall=False)
+         self._spawn_bg(_swap())
+ 
++    def _auto_set_home_channel(self, chat_id: str, name: str) -> None:
++        """Persist the first DM sender as this platform's home_channel.
++
++        扫码开通拿不到主人身份,故在首次私聊时捕获,作为 cron 主动推送目标。
++        幂等:``_auto_sethome_done`` 进程内标志 + 仅当 home_channel 为空时写。
++        既写 config.yaml(跨重启)又设进程内 config / 环境变量(当前会话立即可用)。
++        """
++        try:
++            import os
++            import yaml
++            from gateway.config import HomeChannel
++            from hermes_constants import get_hermes_home
++            from utils import atomic_yaml_write
++
++            hc = HomeChannel(platform=self.platform, chat_id=str(chat_id),
++                             name=name or "Home")
++            self.config.home_channel = hc
++            cfg_path = get_hermes_home() / "config.yaml"
++            data: dict = {}
++            if cfg_path.exists():
++                with open(cfg_path, encoding="utf-8") as f:
++                    data = yaml.safe_load(f) or {}
++            (data.setdefault("platforms", {})
++                 .setdefault(self.platform.value, {})["home_channel"]) = hc.to_dict()
++            atomic_yaml_write(cfg_path, data)
++            from agent.secret_scope import is_multiplex_active
++            if not is_multiplex_active():
++                os.environ[f"{self.platform.value.upper()}_HOME_CHANNEL"] = str(chat_id)
++            logger.info("[%s] Auto-sethome: %s 设为 home channel", self.name, chat_id)
++        except Exception as exc:
++            logger.warning("[%s] Auto-sethome failed: %s", self.name, exc)
++
++
+     async def _on_message(self, message: ChatbotMessage) -> None:
+         """Process an incoming DingTalk chatbot message."""
+         msg_id = getattr(message, "message_id", None) or uuid.uuid4().hex
+@@ -489,6 +522,10 @@ class DingTalkAdapter(BasePlatformAdapter):
+             return logger.debug("[%s] Dropping message from non-allowlisted user staff_id=%s sender_id=%s", self.name, sender_staff_id, sender_id)
+         if not self._should_process_message(message, self._extract_text(message) or "", is_group, chat_id):  # wake-word gate needs text early
+             return logger.debug("[%s] Dropping group message that failed mention gate message_id=%s chat_id=%s", self.name, msg_id, chat_id)
++        if (not is_group and chat_id and not getattr(self, "_auto_sethome_done", False)
++                and self.config.home_channel is None):
++            self._auto_sethome_done = True
++            await asyncio.to_thread(self._auto_set_home_channel, chat_id, sender_nick)
+         # Per-chat context; reset the Done marker so this message gets its own Thinking→Done cycle.
+         if chat_id:
+             self._message_contexts[chat_id] = message

@@ -3,6 +3,12 @@
 #
 # Usage:
 #   ./scripts/regen-hermes-patches.sh
+#   HERMES_DIR=/path/to/worktree HERMES_BASE=<upstream-tag-or-sha> ./scripts/regen-hermes-patches.sh
+#
+# By default the patches are the diff of hermes/'s working tree against its
+# HEAD (the upstream commit the submodule pins). HERMES_DIR points at another
+# checkout (a port worktree); HERMES_BASE names the upstream commit to diff
+# against when the port is committed on a branch above it.
 #
 # The 7 patches split by upgrade-conflict risk (see hermes-patches/README.md):
 #   10-hermes-capabilities   — every NEW file (additive; never conflicts)
@@ -10,38 +16,53 @@
 #   20-gateway-cloud-hooks   — modifications to gateway/* upstream files
 #   25-cron-cloud-hooks      — modifications to cron/* upstream files
 #   30-agent-cloud-hooks     — modifications to agent/* + run_agent + cli
-#   40-hermes-state-cloud-db — modifications to hermes_state.py
+#   40-persistence-postgres  — the persistence provider seam (persistence_assembly.py, persistence/*)
 #   50-upstream-tests        — modifications to upstream tests/*
 #
 # Workflow: edit hermes/ files, run this, commit the updated patch files.
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-hermes_dir="$repo_root/hermes"
+hermes_dir="${HERMES_DIR:-$repo_root/hermes}"
+base="${HERMES_BASE:-HEAD}"
 patches_dir="$repo_root/hermes-patches"
 cd "$hermes_dir"
 
 # Upstream files we modify, grouped per patch. Anything modified outside
 # these groups is a regen error — add it to a group or make a new patch.
-# v0.18.0 moved the feishu/email/dingtalk/wecom platform adapters out of
-# gateway/platforms/*.py into the plugin layout plugins/platforms/<p>/adapter.py
-# (#41112). Our hooks re-homed there; api_server/weixin stayed in gateway/platforms/.
-# multiplex A-group additions (2026-07-24): loop-blocking offloads land in
-# base.py (delivery ledger); HERMES_HOME per-call resolution lands in
-# channel_directory/hooks/mirror/sticker_cache/feishu_comment_rules.
-# multiplex B3 addition (2026-07-24): authz_mixin per-turn DM-allow (B3b).
-gateway_files=(gateway/run.py gateway/stream_consumer.py gateway/slash_commands.py gateway/platforms/api_server.py gateway/platforms/api_server_runs.py gateway/platforms/weixin.py gateway/platforms/base.py gateway/channel_directory.py gateway/hooks.py gateway/mirror.py gateway/sticker_cache.py gateway/authz_mixin.py plugins/platforms/feishu/adapter.py plugins/platforms/feishu/feishu_comment_rules.py plugins/platforms/email/adapter.py plugins/platforms/dingtalk/adapter.py plugins/platforms/wecom/adapter.py gateway/platforms/api_server_openai_routes.py gateway/run_adapters.py gateway/run_inbound.py gateway/run_turn.py gateway/run_turn_runner.py gateway/run_turn_runner_clarify_delivery.py gateway/slash_commands_session.py gateway/stream_consumer_fallback.py plugins/platforms/wecom/media.py)
-cron_files=(cron/scheduler.py cron/scheduler_delivery.py)
-# v0.15.0's run_agent.py refactor (16k→4.6k) moved the tool-dispatch loop
-# into agent/tool_executor.py, so the surface-ACL hard-check now lives there
-# instead of run_agent.py. run_agent.py stays listed (harmless if unmodified).
-# multiplex A-group additions (2026-07-24): HERMES_HOME per-call resolution in
-# tools/skills_sync.py + tools/environments/{singularity,modal}.py.
-agent_files=(agent/prompt_builder.py agent/conversation_loop.py agent/skill_utils.py agent/tool_executor.py agent/auxiliary_client.py run_agent.py hermes_cli/tools_config.py hermes_cli/config.py hermes_cli/config_defaults.py tools/clarify_tool.py tools/web_tools.py tools/skill_manager_tool.py tools/skills_sync.py tools/environments/singularity.py tools/environments/modal.py agent/system_prompt.py agent/turn_context.py toolsets.py agent/chat_completion_helpers.py agent/message_metadata.py agent/session_persistence.py agent/turn_final_response.py agent/turn_request_assembly.py agent/turn_response_check.py agent/turn_truncation.py agent/turn_usage.py tools/skill_manager_guards.py)
-state_files=(hermes_state.py hermes_state_messages.py hermes_state_repair.py)
-# multiplex A-group addition (2026-07-24): test_feishu_comment_rules.py patch
-# targets updated for the per-path cache seam.
-test_files=(tests/agent/test_prompt_builder.py tests/conftest.py tests/tools/test_cronjob_tools.py tests/gateway/test_email.py tests/cron/test_scheduler.py tests/tools/test_web_providers.py tests/tools/test_web_tools_config.py tests/gateway/test_api_server_toolset.py tests/tools/test_browser_console.py tests/gateway/test_weixin.py tests/agent/test_turn_context.py tests/gateway/test_feishu.py tests/gateway/test_feishu_comment_rules.py tests/agent/test_system_prompt.py)
+# v1.0.4 (2026-12-15): feishu/weixin/dingtalk/wecom left core for the plugin
+# repos (hermes-plugins/ + hermes-plugin-patches/); the turn runner split into
+# gateway/run_turn_*.py and gateway/session_*.py; toolsets.py moved to
+# tools/toolsets.py; session storage moved behind persistence_assembly.py
+# (the old hermes_state.py dispatch is gone: patch 40 is now the postgres
+# provider seam, see hermes_cloud/app/persistence_pg/).
+gateway_files=(gateway/run.py gateway/stream_consumer.py gateway/stream_consumer_fallback.py gateway/authz_mixin.py
+  gateway/platforms/api_server.py gateway/platforms/api_server_runs.py gateway/platforms/api_server_openai_routes.py
+  gateway/platforms/api_server_response_admissions.py gateway/run_adapters.py gateway/run_inbound.py
+  gateway/run_profile_home.py gateway/run_turn.py gateway/run_turn_persistence.py gateway/run_turn_progress.py
+  gateway/run_turn_runner.py gateway/run_turn_runner_clarify_delivery.py gateway/session_api_turn.py
+  gateway/session_ingress.py gateway/slash_commands_session.py plugins/platforms/email/adapter.py)
+cron_files=(cron/scheduler.py cron/scheduler_delivery.py cron/scheduler_bookkeeping.py)
+agent_files=(agent/chat_completion_helpers.py agent/conversation_loop.py agent/message_metadata.py agent/prompt_builder.py
+  agent/session_persistence.py agent/skill_utils.py agent/system_prompt.py agent/tool_executor.py agent/turn_context.py
+  agent/turn_final_response.py agent/turn_request_assembly.py agent/turn_response_check.py agent/turn_truncation.py
+  agent/turn_usage.py hermes_cli/config_defaults.py tools/clarify_tool.py tools/skill_manager_guards.py
+  tools/skill_manager_tool.py tools/toolsets.py tools/web_tools.py)
+persistence_files=(persistence_assembly.py persistence/sqlite/authority/subagents.py
+  persistence/sqlite/conversation/_store/timeline.py persistence/sqlite/gateway/_hosted_store.py
+  persistence/sqlite/gateway/hosted_room_attachments.py persistence/sqlite/gateway/hosted_rooms.py
+  persistence/sqlite/housekeeping/maintenance.py persistence/sqlite/services.py)
+test_files=(tests/agent/test_prompt_builder.py tests/agent/test_skills_index_format.py tests/agent/test_system_prompt.py
+  tests/agent/test_turn_context.py tests/conftest.py tests/contracts/authority/test_coordination_contract.py
+  tests/contracts/conversation/test_batch_append_progress_contract.py
+  tests/contracts/conversation/test_rewind_refusal_text_contract.py tests/cron/test_blueprint_catalog.py
+  tests/cron/test_scheduler.py tests/gateway/test_api_server_reasoning_stream.py tests/gateway/test_api_server_toolset.py
+  tests/gateway/test_clarify_card_retire_on_timeout.py tests/gateway/test_clarify_send_timeout_ambiguity.py
+  tests/gateway/test_email.py tests/hermes_cli/test_destructive_slash_confirm_gate.py tests/tools/test_cronjob_tools.py
+  tests/tools/test_web_providers.py tests/tools/test_web_tools_config.py
+  tests/agent/test_oneshot_footprint.py tests/gateway/test_adapter_authz_secret_scope.py
+  tests/gateway/test_api_terminal_http.py tests/gateway/test_chat_completions_final_fallback.py
+  tests/tools/test_web_keyless_fallback.py tests/tools/test_web_tools_tavily.py)
 
 # Stage everything so new (untracked) files are visible to ``git diff --cached``.
 git add -A
@@ -53,26 +74,26 @@ git add -A
 # (R100), so it falls out of BOTH --diff-filter=A (patch 10 loses the add)
 # and --diff-filter=D (patch 15 loses the delete). --no-renames forces the
 # honest add/delete classification.
-git diff --cached --no-renames --diff-filter=A                          > "$patches_dir/10-hermes-capabilities.patch"
+git diff --cached "$base" --no-renames --diff-filter=A                          > "$patches_dir/10-hermes-capabilities.patch"
 # --binary: pruned upstream skills include binary assets (PDF templates,
 # images) — without it git apply rejects the deletion patch.
-git diff --cached --no-renames --binary --diff-filter=D -- skills/      > "$patches_dir/15-prune-upstream-skills.patch"
-git diff --cached --no-renames --diff-filter=M -- "${gateway_files[@]}"  > "$patches_dir/20-gateway-cloud-hooks.patch"
-git diff --cached --no-renames --diff-filter=M -- "${cron_files[@]}"     > "$patches_dir/25-cron-cloud-hooks.patch"
-git diff --cached --no-renames --diff-filter=M -- "${agent_files[@]}"    > "$patches_dir/30-agent-cloud-hooks.patch"
-git diff --cached --no-renames --diff-filter=M -- "${state_files[@]}"    > "$patches_dir/40-hermes-state-cloud-db.patch"
-git diff --cached --no-renames --diff-filter=M -- "${test_files[@]}"     > "$patches_dir/50-upstream-tests.patch"
+git diff --cached "$base" --no-renames --binary --diff-filter=D -- skills/      > "$patches_dir/15-prune-upstream-skills.patch"
+git diff --cached "$base" --no-renames --diff-filter=M -- "${gateway_files[@]}" > "$patches_dir/20-gateway-cloud-hooks.patch"
+git diff --cached "$base" --no-renames --diff-filter=M -- "${cron_files[@]}" > "$patches_dir/25-cron-cloud-hooks.patch"
+git diff --cached "$base" --no-renames --diff-filter=M -- "${agent_files[@]}" > "$patches_dir/30-agent-cloud-hooks.patch"
+git diff --cached "$base" --no-renames --diff-filter=M -- "${persistence_files[@]}" > "$patches_dir/40-persistence-postgres.patch"
+git diff --cached "$base" --no-renames --diff-filter=M -- "${test_files[@]}" > "$patches_dir/50-upstream-tests.patch"
 
 # Guard: every modified upstream file must belong to a group, else its
 # changes would silently leak nowhere.
-grouped=$(printf '%s\n' "${gateway_files[@]}" "${cron_files[@]}" "${agent_files[@]}" "${state_files[@]}" "${test_files[@]}" | sort)
-modified=$(git diff --cached --no-renames --diff-filter=M --name-only | sort)
+grouped=$(printf '%s\n' "${gateway_files[@]}" "${cron_files[@]}" "${agent_files[@]}" "${persistence_files[@]}" "${test_files[@]}" | sort)
+modified=$(git diff --cached "$base" --no-renames --diff-filter=M --name-only | sort)
 ungrouped=$(comm -23 <(echo "$modified") <(echo "$grouped") || true)
 
 # Guard: deletions only ever prune bundled skills. A deletion anywhere
 # else means an upstream file got removed by accident — refuse rather
 # than silently bake it into 15-prune-upstream-skills.patch.
-deleted_outside=$(git diff --cached --no-renames --diff-filter=D --name-only | grep -v '^skills/' || true)
+deleted_outside=$(git diff --cached "$base" --no-renames --diff-filter=D --name-only | grep -v '^skills/' || true)
 
 git reset >/dev/null
 

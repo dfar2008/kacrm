@@ -10,7 +10,7 @@
 
 KaCRM 是基于 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的对话式 AI CRM。通过业务视图管理客户与销售流程，通过自然语言查询信息、整理跟进记录和调用 CRM 工具，并用权限、审批与审计管理业务操作。
 
-[使用指南](docs/user-guide.md) · [部署指南](docs/deployment.md) · [Hermes 升级记录](docs/2026-10-12-hermes-v0.21.6-upgrade.md) · [脚本说明](scripts/README.md) · [反馈问题](https://github.com/dfar2008/kacrm/issues)
+[使用指南](docs/user-guide.md) · [部署指南](docs/deployment.md) · [Hermes 升级记录](docs/2026-12-20-hermes-v1.0.4-upgrade.md) · [脚本说明](scripts/README.md) · [反馈问题](https://github.com/dfar2008/kacrm/issues)
 
 ## 产品架构
 
@@ -153,7 +153,7 @@ git clone --recurse-submodules https://github.com/dfar2008/kacrm.git
 cd kacrm
 ```
 
-当前 Hermes Agent 固定为 **v0.21.6**，提交为 `818c13be1dc4fd28987e1e881a9408224afd4535`。本仓库通过 `hermes-patches/` 提供 CRM 扩展与云端集成，升级需同时验证子模块与补丁。
+当前 Hermes Agent 固定为 **v1.0.4**，提交为 `3158e0779add50282a6fa69e16e4eb2a26a9a623`。本仓库通过 `hermes-patches/` 提供 CRM 扩展与云端集成；飞书、个人微信、钉钉、企业微信渠道插件固定在 `hermes-plugins/`，KaCRM 改动在 `hermes-plugin-patches/`。升级需同时验证子模块、补丁与插件。
 
 ### 2. 初始化环境
 

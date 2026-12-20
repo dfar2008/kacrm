@@ -14,6 +14,23 @@ def prepare(root: Path) -> None:
     shutil.rmtree(hermes / "tests", ignore_errors=True)
     if not (hermes / "crm" / "db.py").is_file():
         raise RuntimeError("KaCRM overlay is missing")
+    _check_channel_plugins(root)
+
+
+def _check_channel_plugins(root: Path) -> None:
+    """Fail the build, not the first profile spawn, when a channel plugin patch no longer applies."""
+    import sys
+    import tempfile
+
+    sys.path.insert(0, str(root))
+    from hermes_cloud.app.hermes_plugin_sync import install_plugin, pinned_plugins
+
+    plugins = pinned_plugins()
+    if not plugins:
+        raise RuntimeError("hermes-plugins/PINS lists no channel plugins")
+    with tempfile.TemporaryDirectory() as home:
+        for plugin in plugins:
+            install_plugin(plugin, Path(home))
 
 
 if __name__ == "__main__":

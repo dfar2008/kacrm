@@ -14,6 +14,10 @@
 !hermes/**
 !hermes-patches/
 !hermes-patches/*.patch
+!hermes-plugins/
+!hermes-plugins/**
+!hermes-plugin-patches/
+!hermes-plugin-patches/**
 !frontend/
 !frontend/**
 !alembic/

@@ -56,11 +56,11 @@ def test_clarify_flatten_hardening_present():
 
 # ── B-adjacent. hermes_state cloud-DB dispatch (patch 40) ────────────────────
 
-def test_hermes_state_cloud_db_dispatch_present():
-    import hermes_state
-    src = importlib.import_module("hermes_state").__file__
-    text = open(src, encoding="utf-8").read()
-    assert "HERMES_USE_CLOUD_DB" in text, "cloud-DB dispatch hook dropped from hermes_state"
+def test_persistence_postgres_provider_present():
+    # v1.0: patch 40 adds the postgres provider to persistence_assembly
+    # (replaces the HERMES_USE_CLOUD_DB SessionDB dispatch).
+    pa = importlib.import_module("persistence_assembly")
+    assert "postgres" in pa._KNOWN_PROVIDERS, "postgres persistence provider dropped"
 
 
 # ── G. cron card-driven delivery (patch 25) ──────────────────────────────────

@@ -21,10 +21,15 @@ dependencies = [
     "segno>=1.6.0",
     # Feishu (Lark) SDK — used by the Feishu channel test-connection probe
     # and cron-delivery helpers (per-profile credentials, not a shared bot).
-    # >=1.6.9: hermes v0.19 feishu adapter passes extra_ua_tags=["channel"]
-    # to lark_oapi.ws.Client (group @mention routing, upstream #50656); that
-    # kwarg does not exist before 1.6.x, so 1.5.x raises TypeError on connect.
-    "lark-oapi>=1.6.9,<1.7",
+    # >=1.7.5: since hermes v1.0.4 the Feishu channel is the official plugin
+    # (hermes-plugins/feishu), whose pyproject requires lark-oapi>=1.7.5,<2.
+    "lark-oapi>=1.7.5,<2",
+    # DingTalk channel plugin (hermes-plugins/dingtalk): the pins hermes core's
+    # former ``dingtalk`` extra carried. qrcode also serves the Feishu plugin's
+    # scan-to-create flow and is a hermes v1.0.4 core dependency.
+    "dingtalk-stream==0.24.3",
+    "alibabacloud-dingtalk==2.2.65",
+    "qrcode==7.4.2",
     # Dev convenience: auto-load repo-root `.env` on dev_server startup.
     "python-dotenv>=1.0.0",
     "psycopg[binary]>=3.1",
@@ -47,12 +52,13 @@ dependencies = [
     # but doesn't bundle it via pip-install; we pin here so the
     # cloud venv has it.
     "croniter>=2.0",
-    # Hermes v0.21.6 gates its own dependency declarations on Python 3.14.
+    # Hermes (v1.0.4) gates its own dependency declarations on Python 3.14.
     # Our cloud venv owns these runtime imports on Python 3.11 as well.
-    "truststore==0.10.4",
+    "truststore==0.10.5",
     "snowballstemmer==3.1.1",
     "tomli-w==1.2.0",
-    "nemo-relay==0.9.3",
+    "nemo-relay>=0.11,<0.12",
+    "defusedxml==0.7.1",
     # Document text-extraction for AI-assistant attachment uploads
     # (hermes_cloud.app.llm.attachments).
     "pypdf>=4.0",

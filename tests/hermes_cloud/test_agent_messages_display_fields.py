@@ -28,6 +28,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+# Hermes v1.0 removed hermes_state_messages and the SessionDB dispatch, so
+# PgSessionDB is no longer reachable; agent state lives in the postgres
+# persistence provider (hermes_cloud/app/persistence_pg). agent_session_pg.py
+# is kept read-only until the legacy tables are dropped (see
+# docs/2026-12-15-hermes-v1.0.4-upgrade-plan.md), and goes with them.
+pytestmark = pytest.mark.skip(reason="PgSessionDB is unreachable from Hermes v1.0 (hermes_state_messages removed)")
+
+
 
 # ---------------------------------------------------------------------------
 # Helpers
