@@ -86,4 +86,12 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - name: Add Rollup's Linux binary (the lockfile was generated on macOS)
+        # Same workaround as the Dockerfile: install exactly the locked Rollup version's native package.
+        run: |
+          pkg="@rollup/rollup-linux-$(node -p 'process.arch')-gnu"
+          version="$(node -p 'require("./node_modules/rollup/package.json").version')"
+          archive="$(npm pack "$pkg@$version" --pack-destination "$RUNNER_TEMP" --silent)"
+          mkdir -p "node_modules/$pkg"
+          tar -xzf "$RUNNER_TEMP/$archive" --strip-components=1 -C "node_modules/$pkg"
       - run: npm run build
