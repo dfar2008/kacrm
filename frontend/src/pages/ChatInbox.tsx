@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   listAgentProfiles, listSessions, getSessionMessages,
-  openChatStream, uploadChatAttachments, type ChatAttachment, AgentProfile, Session,
+  openChatStream, answerRunApproval, uploadChatAttachments, type ChatAttachment, AgentProfile, Session,
   archiveSession, unarchiveSession, deleteSession,
 } from "@/lib/api";
 import { useCurrentUser } from "@/lib/currentUser";
@@ -369,10 +369,19 @@ interface ToolCall {
   error?: string;
   durationMs?: number | null;
 }
+interface ApprovalPrompt {
+  runId: string;
+  requestId: string | null;
+  executionGeneration: number | null;
+  command: string;
+  description: string;
+  choices: string[];
+}
 interface Segment {
-  kind: "text" | "reasoning" | "tool";
+  kind: "text" | "reasoning" | "tool" | "approval";
   text?: string;
   tool?: ToolCall;
+  approval?: ApprovalPrompt;
 }
 interface TurnMeta {
   total_ms: number;
@@ -825,6 +834,14 @@ export function ChatInboxPage() {
               });
             }
           }
+          else if (parsed.type === "approval") {
+            const approval: ApprovalPrompt = {
+              runId: parsed.runId, requestId: parsed.requestId,
+              executionGeneration: parsed.executionGeneration, command: parsed.command,
+              description: parsed.description, choices: parsed.choices,
+            };
+            patchLast(m => ({ ...m, segments: [...m.segments, { kind: "approval", approval }] }));
+          }
           else if (parsed.type === "turn_done") {
             patchLast(m => ({ ...m, turnMeta: parsed.turnMeta }));
           }
@@ -1062,6 +1079,7 @@ export function ChatInboxPage() {
               key={i}
               msg={m}
               agentName={activeProfile?.id}
+              profileId={profileId}
               showThinking={streaming && i === messages.length - 1 && m.role === "assistant"}
             />
           ))}
@@ -1278,6 +1296,78 @@ function ToolSegment({ tool }: { tool: ToolCall }) {
   );
 }
 
+// A command the agent wants to run is waiting for the user's consent (Hermes approvals).
+// The gateway holds the turn until it is answered or its timeout fails it closed.
+// "always" (a permanent allowlist entry for the command pattern) is left to the admin's
+// config, not offered as a one-click answer in a sales chat.
+const APPROVAL_CHOICE_ORDER = ["once", "session", "deny"];
+
+function ApprovalSegment(
+  { approval, profileId }: { approval: ApprovalPrompt; profileId?: string | null },
+) {
+  const t = useT();
+  const [state, setState] = useState<"pending" | "submitting" | "approved" | "denied" | "error">("pending");
+  const [error, setError] = useState("");
+  const choices = APPROVAL_CHOICE_ORDER.filter(c => approval.choices.includes(c));
+
+  async function answer(choice: string) {
+    setState("submitting");
+    setError("");
+    try {
+      await answerRunApproval(approval.runId, choice, {
+        requestId: approval.requestId, executionGeneration: approval.executionGeneration, profileId,
+      });
+      setState(choice === "deny" ? "denied" : "approved");
+    } catch (e: any) {
+      setError(e?.message || String(e));
+      setState("error");
+    }
+  }
+
+  const answered = state === "approved" || state === "denied";
+  return (
+    <div className="tool-call-block" style={{
+      borderLeft: "3px solid var(--warning, #d08a00)",
+      background: "var(--warning-soft, rgba(208,138,0,0.07))",
+      padding: "10px 12px", borderRadius: 6,
+    }}>
+      <div style={{ fontWeight: 600, marginBottom: 6 }}>⚠️ {t("chat.approval.title")}</div>
+      {approval.description && (
+        <div style={{ marginBottom: 6, lineHeight: 1.5 }}>{approval.description}</div>
+      )}
+      {approval.command && (
+        <div style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 2 }}>{t("chat.approval.command")}</div>
+          <pre style={{ margin: 0, padding: "6px 8px", whiteSpace: "pre-wrap", wordBreak: "break-all",
+                        background: "var(--code-bg, rgba(0,0,0,0.05))", borderRadius: 4, fontSize: 12 }}>
+            {approval.command}
+          </pre>
+        </div>
+      )}
+      {answered ? (
+        <div style={{ color: "var(--muted)" }}>
+          {t(state === "approved" ? "chat.approval.answered.approved" : "chat.approval.answered.denied")}
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {choices.map(c => (
+            <button key={c} type="button" className={c === "deny" ? "btn" : "btn btn-primary"}
+                    disabled={state === "submitting"} onClick={() => answer(c)}>
+              {t(`chat.approval.choice.${c}`)}
+            </button>
+          ))}
+          {state === "submitting" && <span style={{ color: "var(--muted)" }}>{t("chat.approval.submitting")}</span>}
+        </div>
+      )}
+      {state === "error" && (
+        <div style={{ color: "var(--danger, #c0392b)", marginTop: 6 }}>
+          {t("chat.approval.failed", { error })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // 活占位:静止的"思考中…"在长等待时像卡死。计秒让用户知道系统活着、等了多久。
 // (思考内容本身按 2026-07-07 裁定不展示——原始思维链非用户级内容。)
 function ThinkingTicker({ label }: { label: string }) {
@@ -1294,7 +1384,8 @@ function ThinkingTicker({ label }: { label: string }) {
 }
 
 function MessageBubble(
-  { msg, agentName, showThinking }: { msg: Msg; agentName?: string; showThinking?: boolean },
+  { msg, agentName, profileId, showThinking }:
+  { msg: Msg; agentName?: string; profileId?: string | null; showThinking?: boolean },
 ) {
   const t = useT();
   const isUser = msg.role === "user";
@@ -1323,6 +1414,9 @@ function MessageBubble(
           if (s.kind === "reasoning") return null;
           if (s.kind === "tool" && s.tool) {
             return <ToolSegment key={i} tool={s.tool} />;
+          }
+          if (s.kind === "approval" && s.approval) {
+            return <ApprovalSegment key={i} approval={s.approval} profileId={profileId} />;
           }
           return null;
         })}

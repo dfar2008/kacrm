@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os as _os
+import re as _re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -40,6 +41,7 @@ from hermes_cloud.app.auth_store import InMemoryAuthStore, SqlAlchemyAuthStore
 from hermes_cloud.app.crm_auth_store import CrmUsersAuthStore
 from hermes_cloud.app.crm_profile_store import CrmProfileStore
 from hermes_cloud.app.config import AppConfig
+from hermes_cloud.app.sse_frames import assistant_delta
 from hermes_cloud.app.config_store import InMemoryConfigStore, SqlAlchemyConfigStore
 from hermes_cloud.app.hermes_patcher import PatchApplyError, ensure_hermes_patches_applied
 # session_store substrate removed in charter v2 §定律 4 cleanup —
@@ -57,6 +59,9 @@ from hermes_cloud.app.skill_policy import is_default_crm_skill, resolve_disabled
 # directly — no A/B variant routing, no inference-server side
 # adapter loading.
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+
+# Run ids the gateway issues (chat completion ids: ``chatcmpl-<hex>``).
+_RUN_ID_RE = _re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 logger = logging.getLogger(__name__)
 
@@ -1400,15 +1405,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                                 obj = _json.loads(data_str)
                             except Exception:
                                 continue
+                            if not isinstance(obj, dict):
+                                continue
                             # Last frame: usage roll-up (and model echo).
                             u = obj.get("usage")
                             if isinstance(u, dict) and u:
                                 captured_usage = u
                                 if isinstance(obj.get("model"), str):
                                     captured_model = obj["model"]
-                            delta = (
-                                (obj.get("choices") or [{}])[0].get("delta") or {}
-                            )
+                            # Named events (approval.request, hermes.*) share the data lines and are
+                            # not completion chunks; approval.request's ``choices`` is a list of
+                            # strings. Observing must never break the stream it forwards.
+                            delta = assistant_delta(obj)
+                            if delta is None:
+                                continue
                             if delta.get("type") in ("reasoning", "thinking"):
                                 continue  # reasoning is NOT the draft
                             c = delta.get("content")
@@ -1738,6 +1748,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             media_type=mime,
             headers={"Content-Disposition": f"{disp}; filename*=UTF-8''{fn}"},
         )
+
+    @app.post("/v1/runs/{run_id}/approval")
+    async def run_approval(run_id: str, request: Request):
+        """Answer a pending command approval of a streaming chat turn.
+
+        The gateway streams ``event: approval.request`` (its ``run_id`` is the
+        completion id) and waits for ``POST /v1/runs/{run_id}/approval`` with
+        ``{"choice": "once"|"session"|"always"|"deny", "request_id": ...}``.
+        Forwarded to the caller's own profile gateway, like the chat itself.
+        """
+        user_id = require_bearer_auth(request, cfg)
+        if not user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"error": {"message": "Authentication required.",
+                                  "type": "authentication_error", "code": "unauthorized"}},
+            )
+        if not _RUN_ID_RE.fullmatch(run_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": {"message": "Invalid run id.", "type": "invalid_request_error",
+                                  "code": "invalid_run_id"}},
+            )
+        return await _proxy(request, user_id, f"/v1/runs/{run_id}/approval", method="POST")
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):

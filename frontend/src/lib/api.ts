@@ -3075,3 +3075,34 @@ export const listModuleWorkflowRuns = (
 
 export const restorePayment = (recordId: number) =>
   request<{ success: boolean; id: number }>("POST", `/crm/records/payments/${recordId}/restore`, {});
+
+
+/** Answer a command approval the agent is waiting on in a streaming chat turn
+ *  (``event: approval.request``). The cloud forwards it to the profile gateway. */
+export async function answerRunApproval(
+  runId: string,
+  choice: string,
+  opts: { requestId?: string | null; executionGeneration?: number | null; profileId?: string | null } = {},
+): Promise<void> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (opts.profileId) headers["X-Profile-Id"] = opts.profileId;
+  // Under the gateway's session authority the body must be exactly
+  // {choice, request_id, execution_generation}; the event carries both ids.
+  const body: Record<string, unknown> = { choice };
+  if (opts.requestId) body.request_id = opts.requestId;
+  if (opts.executionGeneration != null) body.execution_generation = opts.executionGeneration;
+  const res = await fetch(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
+    method: "POST",
+    headers,
+    credentials: "include",
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let msg = `Error ${res.status}`;
+    try {
+      const d = await res.json();
+      msg = (d as any)?.error?.message || (d as any)?.detail?.error?.message || msg;
+    } catch {}
+    throw new ApiError(res.status, msg);
+  }
+}

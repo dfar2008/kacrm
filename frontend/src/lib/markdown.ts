@@ -93,6 +93,18 @@ export type SSEEvent =
       turnMeta: { total_ms: number; queued_ms?: number | null; api_calls: number | null; tool_count: number | null };
     }
   | { type: "draft_id"; draft_id: number }
+  | {
+      type: "approval";
+      /** Run id (the completion id) to answer via ``POST /v1/runs/{runId}/approval``. */
+      runId: string;
+      requestId: string | null;
+      /** Turn generation the gateway's session authority requires back with the answer. */
+      executionGeneration: number | null;
+      command: string;
+      description: string;
+      /** Answers the gateway accepts: once / session / always / deny. */
+      choices: string[];
+    }
   | { type: "done" };
 
 export function parseSSEEvent(eventType: string, dataStr: string): SSEEvent | null {
@@ -100,6 +112,24 @@ export function parseSSEEvent(eventType: string, dataStr: string): SSEEvent | nu
   let obj: any;
   try { obj = JSON.parse(dataStr); } catch { return null; }
 
+  if (eventType === "approval.request") {
+    // A command the agent wants to run needs the user's consent. The turn waits for
+    // POST /v1/runs/{run_id}/approval; without an answer it times out and fails closed.
+    const runId = typeof obj?.run_id === "string" ? obj.run_id : "";
+    if (!runId) return null;
+    const choices = Array.isArray(obj.choices)
+      ? obj.choices.filter((c: unknown): c is string => typeof c === "string")
+      : [];
+    return {
+      type: "approval",
+      runId,
+      requestId: typeof obj.request_id === "string" ? obj.request_id : null,
+      executionGeneration: Number.isInteger(obj.execution_generation) ? obj.execution_generation : null,
+      command: typeof obj.command === "string" ? obj.command : "",
+      description: typeof obj.description === "string" ? obj.description : "",
+      choices: choices.length ? choices : ["once", "deny"],
+    };
+  }
   if (eventType === "hermes.draft.id") {
     const id = Number(obj?.draft_id);
     if (Number.isFinite(id) && id > 0) return { type: "draft_id", draft_id: id };
