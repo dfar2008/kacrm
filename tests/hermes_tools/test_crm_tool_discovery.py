@@ -22,7 +22,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 _PROBE = """
-import json
+import json, logging, io
+_log = io.StringIO()
+_h = logging.StreamHandler(_log); _h.setLevel(logging.INFO)
+logging.getLogger("tools.crm_tools").addHandler(_h); logging.getLogger("tools.crm_tools").setLevel(logging.INFO)
 from tools.registry import discover_builtin_tools, registry, _TOOL_MODULES
 imported = discover_builtin_tools()
 from tools.toolsets import _get_plugin_toolset_keys
@@ -30,7 +33,8 @@ names = sorted(n for n in registry.get_all_tool_names() if registry.get_toolset_
 print(json.dumps({"listed": "tools.crm_tools" in _TOOL_MODULES,
                   "imported": "tools.crm_tools" in imported,
                   "crm_tools": names,
-                  "crm_toolset_offered": "crm" in _get_plugin_toolset_keys()}))
+                  "crm_toolset_offered": "crm" in _get_plugin_toolset_keys(),
+                  "log": _log.getvalue()[-1500:]}))
 """
 
 
@@ -52,7 +56,8 @@ def test_cloud_gateway_discovers_the_crm_tools():
     assert result["listed"], "tools.crm_tools is missing from tools.registry._TOOL_MODULES"
     assert result["imported"]
     for tool in ("crm_search", "crm_get", "crm_write", "crm_note_create"):
-        assert tool in result["crm_tools"], f"{tool} not registered by discovery: {result['crm_tools']}"
+        assert tool in result["crm_tools"], (
+            f"{tool} not registered by discovery: {result['crm_tools']}; crm_tools log: {result['log']}")
     assert result["crm_toolset_offered"], "the crm toolset is not offered to platforms"
 
 
