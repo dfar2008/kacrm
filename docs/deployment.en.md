@@ -45,7 +45,8 @@ uv pip install --python .venv/bin/python \
   'PyJWT[crypto]==2.13.0' 'aiohttp>=3.13.3,<4' \
   truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
   defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 \
-  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16'
+  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16' \
+  'cryptography>=50.0.0,<51'
 
 cd frontend
 npm ci
@@ -53,7 +54,7 @@ npm run build
 cd ..
 ```
 
-The `defusedxml`, `qrcode`, `lark-oapi`, `dingtalk-*` and `websockets` pins come from the channel plugins (`hermes-plugins/<name>/pyproject.toml`). The plugins need no separate install: when the cloud starts a profile it copies them into that profile's `plugins/` directory and applies the patches.
+The `defusedxml`, `qrcode`, `lark-oapi`, `dingtalk-*`, `websockets` and `cryptography` requirements come from the channel plugins (`hermes-plugins/<name>/pyproject.toml`). The plugins need no separate install: when the cloud starts a profile it copies them into that profile's `plugins/` directory and applies the patches.
 
 This is the basic environment. Enabled models, channels, browser tools, and document tools may require additional dependencies. Install the relevant extras from `hermes/pyproject.toml` and verify the features you use.
 

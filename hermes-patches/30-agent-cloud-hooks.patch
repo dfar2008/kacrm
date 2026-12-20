@@ -645,6 +645,20 @@ index 6bc2b696c5..7301cb5943 100644
                      "order with the question text echoed."
                  ),
                  "items": {
+diff --git a/tools/registry.py b/tools/registry.py
+index 2872fb9fe3..5716eda6c0 100644
+--- a/tools/registry.py
++++ b/tools/registry.py
+@@ -95,6 +95,9 @@ _TOOL_MODULES: tuple[str, ...] = (
+     "tools.code_execution_tool",
+     "tools.computer_use_tool",
+     "tools.connectors.tool",
++    # KaCRM: the CRM tools (crm_search, crm_get, crm_write, ...). Since v1.0 discovery imports only the
++    # modules listed here, so an unlisted module never registers its tools.
++    "tools.crm_tools",
+     "tools.cronjob_tools",
+     "tools.delegate_task_tool",
+     "tools.discord_tool",
 diff --git a/tools/skill_manager_guards.py b/tools/skill_manager_guards.py
 index cba3ea7e91..3ae3df30a1 100644
 --- a/tools/skill_manager_guards.py

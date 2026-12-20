@@ -38,7 +38,8 @@ echo "======================================================================"
 # 1. Cross-surface acceptance suite (SPA / IM / Agent / persistence / clarify).
 step "1/4 cross-surface acceptance suite (test_upgrade_acceptance_*.py)"
 "$venv_py" -m pytest "$repo_root"/tests/hermes_cloud/test_upgrade_acceptance_*.py \
-    "$repo_root"/tests/hermes_cloud/test_home_channel_env_bridge.py -q
+    "$repo_root"/tests/hermes_cloud/test_home_channel_env_bridge.py \
+    "$repo_root"/tests/hermes_tools -q
 check "$?" "acceptance suite (patches/adapters/agent/persistence/clarify)"
 
 # 2. Postgres state-store contract: PG overrides still line up with upstream's
