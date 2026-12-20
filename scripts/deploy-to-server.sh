@@ -175,15 +175,19 @@ rsync -az --exclude='__pycache__' -e "$RSH" "$repo_root/scripts/" "$SSH_HOST:$RE
 RUNTIME_DEPS="truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
 defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 \
 'websockets>=15.0.1,<16'"
-say "ensure v$HERMES_VERSION runtime dependencies"
-$SSH "$SSH_HOST" "cd '$REMOTE' && \
+# The service is already stopped here, so a slow index means downtime: KACRM_REMOTE_PIP_INDEX names a
+# nearby mirror (e.g. the cloud provider's internal one), and the install is bounded by a timeout.
+PIP_INDEX_ARGS=""
+[[ -n "${KACRM_REMOTE_PIP_INDEX:-}" ]] && PIP_INDEX_ARGS="--index-url ${KACRM_REMOTE_PIP_INDEX}"
+say "ensure v$HERMES_VERSION runtime dependencies${KACRM_REMOTE_PIP_INDEX:+ (index: $KACRM_REMOTE_PIP_INDEX)}"
+$SSH "$SSH_HOST" "cd '$REMOTE' && export UV_HTTP_TIMEOUT=120 && \
     if command -v uv >/dev/null 2>&1; then \
-        uv pip install --python .venv/bin/python $RUNTIME_DEPS; \
+        timeout 600 uv pip install --python .venv/bin/python $PIP_INDEX_ARGS $RUNTIME_DEPS; \
     elif [ -x /home/ubuntu/.local/bin/uv ]; then \
-        /home/ubuntu/.local/bin/uv pip install --python .venv/bin/python $RUNTIME_DEPS; \
+        timeout 600 /home/ubuntu/.local/bin/uv pip install --python .venv/bin/python $PIP_INDEX_ARGS $RUNTIME_DEPS; \
     else \
-        .venv/bin/python -m pip install $RUNTIME_DEPS; \
-    fi" || { say "runtime dependency install failed"; rollback; exit 1; }
+        timeout 600 .venv/bin/python -m pip install $PIP_INDEX_ARGS $RUNTIME_DEPS; \
+    fi" || { say "runtime dependency install failed or timed out"; rollback; exit 1; }
 
 # ── 4c. Sync bundled skills → per-profile copies (defeat curator shadow) ──
 # Per-profile skill copies (~/.kacrm/profiles/*/skills/) shadow the bundled
