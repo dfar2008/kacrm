@@ -170,7 +170,12 @@ def _home_channel_env_overrides(platforms: object) -> dict[str, str]:
     therefore projects the structured value into env at spawn, the same
     bridging pattern used for provider API keys.
 
-    Reuses hermes' own platform->env-var map so non-standard names
+    Since Hermes v1.0 the scheduler also falls back to the structured
+    ``home_channel`` itself; the projection still matters because env wins
+    over config there, so a stale ``*_HOME_CHANNEL`` left in a profile's
+    environment would otherwise shadow the bound chat.
+
+    Reuses hermes' own platform->env-var resolver so non-standard names
     (matrix -> MATRIX_HOME_ROOM, email -> EMAIL_HOME_ADDRESS) stay
     correct. Returns ``{}`` on any shape/import problem — a missing
     bridge degrades to "cron skips that channel", never a spawn crash.
@@ -178,14 +183,16 @@ def _home_channel_env_overrides(platforms: object) -> dict[str, str]:
     if not isinstance(platforms, dict):
         return {}
     try:
-        from cron.scheduler_delivery import _HOME_TARGET_ENV_VARS
+        # v1.0: the static platform map became a resolver that also covers
+        # plugin platforms (cron_deliver_env_var) and platforms that left core.
+        from cron.scheduler_delivery import _resolve_home_env_var
     except Exception as exc:
         # Loud, not silent: if hermes renames/moves this symbol, the bridge
         # would no-op and cron would silently stop delivering again — the
         # exact failure mode this fix exists to kill. Surface it in logs.
         logger.warning(
             "home_channel env bridge disabled: cannot import "
-            "cron.scheduler_delivery._HOME_TARGET_ENV_VARS (%s)", exc,
+            "cron.scheduler_delivery._resolve_home_env_var (%s)", exc,
         )
         return {}
     overrides: dict[str, str] = {}
@@ -198,7 +205,10 @@ def _home_channel_env_overrides(platforms: object) -> dict[str, str]:
         chat_id = str(home.get("chat_id") or "").strip()
         if not chat_id:
             continue
-        env_var = _HOME_TARGET_ENV_VARS.get(str(channel).lower())
+        try:
+            env_var = _resolve_home_env_var(str(channel).lower())
+        except Exception:  # noqa: BLE001 - one odd platform must not drop the rest
+            env_var = ""
         if not env_var:
             continue
         overrides[env_var] = chat_id

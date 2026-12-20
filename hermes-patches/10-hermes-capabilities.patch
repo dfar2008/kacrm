@@ -32716,7 +32716,7 @@ index 0000000000..abcc1b9c59
 +  - minimax
 diff --git a/plugins/web/minimax/provider.py b/plugins/web/minimax/provider.py
 new file mode 100644
-index 0000000000..a275607268
+index 0000000000..f0467fdc9b
 --- /dev/null
 +++ b/plugins/web/minimax/provider.py
 @@ -0,0 +1,124 @@
@@ -32795,7 +32795,7 @@ index 0000000000..a275607268
 +        ]
 +        try:
 +            proc = subprocess.run(
-+                cmd, capture_output=True, text=True, timeout=75,
++                cmd, capture_output=True, text=True, timeout=75, stdin=subprocess.DEVNULL,
 +            )
 +        except subprocess.TimeoutExpired:
 +            return {"success": False, "error": "mmx search timed out"}
@@ -39095,10 +39095,10 @@ index 0000000000..1a9eb36e49
 +    )
 diff --git a/tests/agent/test_cloud_v0216_port.py b/tests/agent/test_cloud_v0216_port.py
 new file mode 100644
-index 0000000000..108cefc11d
+index 0000000000..4b9f0a7a9d
 --- /dev/null
 +++ b/tests/agent/test_cloud_v0216_port.py
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,270 @@
 +from types import SimpleNamespace as NS
 +from unittest.mock import MagicMock, patch
 +from functools import partial
@@ -39130,11 +39130,12 @@ index 0000000000..108cefc11d
 +def test_message_timing_and_wire_filter():
 +    from agent.session_persistence import _db_flush_row
 +    from agent.message_metadata import without_persistence_fields
++    # v1.0: the transcript has no per-message timing column, and a managed worker's persistence RPC
++    # rejects unknown row keys (invalid_params), so flush rows never carry duration_ms. Turn timing is
++    # recorded once per turn through messages.set_turn_meta.
 +    a=NS(_last_api_duration_ms=9000, _tool_durations={'id':2.5})
-+    assert _db_flush_row(a,{'role':'assistant','content':'first','_gen_ms':100},False)['duration_ms']==100
-+    assert _db_flush_row(a,{'role':'assistant','content':'second','_gen_ms':200},False)['duration_ms']==200
-+    assert _db_flush_row(a,{'role':'tool','tool_call_id':'id','duration_ms':123},False)['duration_ms']==123
-+    assert _db_flush_row(a,{'role':'tool','tool_call_id':'id'},False)['duration_ms']==2500
++    assert 'duration_ms' not in _db_flush_row(a,{'role':'assistant','content':'first','_gen_ms':100},False)
++    assert 'duration_ms' not in _db_flush_row(a,{'role':'tool','tool_call_id':'id','duration_ms':123},False)
 +    assert without_persistence_fields({'role':'assistant','_gen_ms':100,'duration_ms':123})=={'role':'assistant'}
 +
 +@pytest.mark.parametrize('concurrent', [False,True])
@@ -39194,13 +39195,17 @@ index 0000000000..108cefc11d
 +
 +
 +def test_fingerprint_external_edits_and_budget(tmp_path,monkeypatch):
-+    from agent.prompt_builder import _build_all_skills_fingerprint, _render_skills_index
++    # v1.0.4: KaCRM's _build_all_skills_fingerprint is superseded by upstream (#92313): the skills
++    # prompt LRU key now carries _build_skills_manifest() of the local AND every external root.
++    from agent.prompt_builder import _build_skills_manifest, _render_skills_index
 +    from agent.skill_utils import extract_skill_description,iter_skill_index_files
 +    skill=tmp_path/'active'/'SKILL.md';skill.parent.mkdir();skill.write_text('a')
 +    backup=tmp_path/'guide.bak.1'/'SKILL.md';backup.parent.mkdir();backup.write_text('old')
 +    assert list(iter_skill_index_files(tmp_path,'SKILL.md'))==[skill]
-+    before=_build_all_skills_fingerprint([tmp_path]);skill.write_text('changed')
-+    assert before!=_build_all_skills_fingerprint([tmp_path])
++    before=_build_skills_manifest(tmp_path)
++    assert list(before)==['active/SKILL.md']
++    skill.write_text('changed')
++    assert before!=_build_skills_manifest(tmp_path)
 +    assert 'When to use:' in extract_skill_description({'description':'a'*100,'when_to_use':'trigger'})
 +    monkeypatch.setenv('HERMES_SKILLS_INDEX_BUDGET_CHARS','100')
 +    text=_render_skills_index({'large':[('one','x'*500),('two','y'*500)],'small':[('three','ok')]},{},None,{'skill_view'})
@@ -39210,11 +39215,12 @@ index 0000000000..108cefc11d
 +
 +
 +def test_registry_cloud_fallback_and_defaults():
-+    from hermes_cli.tools_config import _get_plugin_toolset_keys
++    # v1.0.4: the cloud registry fallback moved from hermes_cli.tools_config into tools.toolsets.
++    from tools.toolsets import _get_plugin_toolset_keys
 +    from tools.registry import registry
-+    from toolsets import TOOLSETS,resolve_toolset
++    from tools.toolsets import TOOLSETS,resolve_toolset
 +    from hermes_cli.config_defaults import DEFAULT_CONFIG
-+    with patch('hermes_cli.plugins.get_plugin_toolset_keys_nowait',return_value={'existing'}),patch.object(registry,'get_registered_toolset_names',return_value=['crm','browser-cdp','terminal']):
++    with patch('tools.toolsets._projected_plugin_toolsets',return_value=None),patch('hermes_cli.plugins.get_plugin_toolset_keys_nowait',return_value={'existing'}),patch.object(registry,'get_registered_toolset_names',return_value=['crm','browser-cdp','terminal']):
 +        assert _get_plugin_toolset_keys()=={'existing','crm'}
 +    assert not any(n.startswith('browser_') for n in resolve_toolset('hermes-api-server'))
 +    assert DEFAULT_CONFIG['approvals']['destructive_slash_confirm'] is False
@@ -40005,13 +40011,14 @@ index 0000000000..cadcde6b0a
 +        scheduler._coach_digest_delivery({"user_id": None})
 diff --git a/tests/gateway/test_cloud_v0216_integration.py b/tests/gateway/test_cloud_v0216_integration.py
 new file mode 100644
-index 0000000000..ec4c657c6b
+index 0000000000..8d504b8dd9
 --- /dev/null
 +++ b/tests/gateway/test_cloud_v0216_integration.py
-@@ -0,0 +1,308 @@
-+"""Cloud hooks across v0.21.6's real middleware, runtime and admission seams."""
+@@ -0,0 +1,369 @@
++"""Cloud hooks across v1.0.4's real middleware, runtime and admission seams (first written for v0.21.6)."""
 +import asyncio
 +import copy
++import json
 +from pathlib import Path
 +from types import SimpleNamespace
 +from unittest.mock import AsyncMock
@@ -40021,49 +40028,107 @@ index 0000000000..ec4c657c6b
 +
 +from gateway.config import GatewayConfig, Platform, PlatformConfig
 +from gateway.platforms.api_server import APIServerAdapter
++from gateway.platforms.base import BasePlatformAdapter, SendResult
 +from gateway.run import GatewayRunner
 +from gateway.session import SessionSource
 +
 +
++class _ReloadBot(BasePlatformAdapter):
++    """Connects without a network; records the HERMES_HOME it was built under."""
++
++    def __init__(self, config, platform):
++        super().__init__(config, platform)
++        from hermes_constants import get_hermes_home
++        self.home = get_hermes_home()
++        self.disconnected = False
++
++    async def connect(self, *, is_reconnect=False):
++        return True
++
++    async def disconnect(self):
++        self.disconnected = True
++
++    async def send(self, chat_id, content, reply_to=None, metadata=None):
++        return SendResult(success=True, message_id='1')
++
++    async def get_chat_info(self, chat_id):
++        return {'id': chat_id}
++
++
 +@pytest.mark.asyncio
-+async def test_reload_under_actual_target_profile_middleware(tmp_path, monkeypatch):
++async def test_reload_adapters_drives_a_real_runner_through_bind_rebind_unbind(tmp_path, monkeypatch):
++    """POST /internal/profiles/<p>/reload-adapters against a real (unstarted) GatewayRunner: the cloud's
++    channel bind starts the tenant's bot under the tenant's home, an unchanged reload leaves it alone, a
++    rebind (new credential) replaces it, an unbind stops it; other tenants and the default are untouched."""
 +    import hermes_cli.profiles as profiles
++    from agent.secret_scope import is_multiplex_active, set_multiplex_active
++    from hermes_cli.profile_env import invalidate_env_file_cache
 +    from hermes_constants import get_hermes_home
 +
 +    primary = tmp_path / '.hermes'
-+    tenant = primary / 'profiles' / 'alice'
-+    tenant.mkdir(parents=True)
++    tenant, other = primary / 'profiles' / 'alice', primary / 'profiles' / 'bob'
++    for home in (tenant, other):
++        home.mkdir(parents=True)
++        (home / 'config.yaml').write_text('platforms: {}\n')
++    (primary / 'config.yaml').write_text('platforms: {}\n')
++    served = [('default', primary), ('alice', tenant), ('bob', other)]
 +    monkeypatch.setenv('HERMES_HOME', str(primary))
 +    monkeypatch.setattr(profiles, '_get_profiles_root', lambda: primary / 'profiles')
 +    monkeypatch.setattr(profiles, '_get_default_hermes_home', lambda: primary)
-+    monkeypatch.setattr(profiles, 'get_profile_dir', lambda name: primary if name == 'default' else primary / 'profiles' / name)
-+    monkeypatch.setattr(profiles, 'profiles_to_serve', lambda **kw: [('default', primary), ('alice', tenant)])
-+    runner = object.__new__(GatewayRunner)
-+    runner.config = GatewayConfig(multiplex_profiles=True)
-+    runner._primary_profile_name = 'default'
-+    runner.adapters = {}
-+    runner._profile_adapters = {'alice': {}}
-+    runner._profile_failed_platforms = {}
-+    observed = []
++    monkeypatch.setattr(profiles, 'profiles_to_serve', lambda *a, **kw: list(served))
++    was_multiplex = is_multiplex_active()
++    try:
++        runner = GatewayRunner(GatewayConfig(multiplex_profiles=True))
++        runner._primary_profile_name = 'default'
++        runner._running = True
++        runner._note_served_profiles(served)
++        bob_map = runner._profile_adapters.setdefault('bob', {})
++        built = []
 +
-+    async def start(name, home, claimed, *, target_map, stats):
-+        assert profiles.get_active_profile_name() == 'alice'
-+        assert get_hermes_home() == tenant
-+        observed.append(name)
-+        stats['attempted'] = 0
-+        return 0
++        async def create(platform, config):
++            built.append(_ReloadBot(config, platform))
++            return built[-1]
 +
-+    monkeypatch.setattr(runner, '_start_one_profile_adapters', start)
-+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
-+    adapter.gateway_runner = runner
-+    monkeypatch.setattr(adapter, '_check_auth', lambda req: None)
-+    req = make_mocked_request('POST', '/internal/profiles/alice/reload-adapters', match_info={'profile': 'alice'})
-+    response = await adapter._make_profile_prefix_middleware()(req, adapter._handle_reload_profile_adapters)
-+    assert response.status == 200
-+    assert observed == ['alice']
-+    assert get_hermes_home() == primary
-+    with pytest.raises(ValueError, match='active profile'):
-+        await runner.reload_profile_adapters('default')
++        monkeypatch.setattr(runner, '_create_adapter_off_loop_deps', create)
++        adapter = APIServerAdapter(PlatformConfig(enabled=True))
++        adapter.gateway_runner = runner
++        monkeypatch.setattr(adapter, '_check_auth', lambda req: None)
++
++        async def reload(profile='alice'):
++            invalidate_env_file_cache()
++            req = make_mocked_request('POST', f'/internal/profiles/{profile}/reload-adapters',
++                                      match_info={'profile': profile})
++            response = await adapter._make_profile_prefix_middleware()(req, adapter._handle_reload_profile_adapters)
++            return response.status, json.loads(response.text)
++
++        # Bind: the cloud writes the channel credential, then reloads.
++        (tenant / 'config.yaml').write_text('platforms:\n  telegram:\n    enabled: true\n')
++        (tenant / '.env').write_text('TELEGRAM_BOT_TOKEN=111:aaa\n')
++        assert await reload() == (200, {'reloaded': 'alice', 'connected': 1})
++        first = runner._profile_adapters['alice'][Platform.TELEGRAM]
++        assert built == [first] and first.home == tenant
++        assert get_hermes_home() == primary
++
++        # Nothing changed: the live bot is not bounced.
++        assert await reload() == (200, {'reloaded': 'alice', 'connected': 1})
++        assert built == [first] and not first.disconnected
++
++        # Rebind: a new credential replaces the bot.
++        (tenant / '.env').write_text('TELEGRAM_BOT_TOKEN=222:bbb\n')
++        assert await reload() == (200, {'reloaded': 'alice', 'connected': 1})
++        assert len(built) == 2 and first.disconnected
++        assert runner._profile_adapters['alice'][Platform.TELEGRAM] is built[1]
++
++        # Unbind.
++        (tenant / 'config.yaml').write_text('platforms:\n  telegram:\n    enabled: false\n')
++        assert await reload() == (200, {'reloaded': 'alice', 'connected': 0})
++        assert runner._profile_adapters['alice'] == {} and built[1].disconnected
++
++        assert runner._profile_adapters['bob'] is bob_map and bob_map == {}
++        status, body = await reload('default')
++        assert status == 409 and body['error']['code'] == 'cannot_reload_active_profile'
++    finally:
++        set_multiplex_active(was_multiplex)
 +
 +
 +@pytest.mark.parametrize('selection,expected_model,expected_provider,expected_key', [
@@ -40080,7 +40145,8 @@ index 0000000000..ec4c657c6b
 +def test_create_agent_model_precedence(selection, expected_model, expected_provider, expected_key, monkeypatch):
 +    import gateway.run as run
 +    import run_agent
-+    import hermes_cli.tools_config as tools_config
++    import tools.toolsets as toolsets
++    import gateway.platforms.api_server_store as api_server_store
 +
 +    adapter = APIServerAdapter(PlatformConfig(enabled=True))
 +    cfg = {'custom_providers': [{'name': 'tenant-custom', 'models': ['spa/model'],
@@ -40093,8 +40159,9 @@ index 0000000000..ec4c657c6b
 +    monkeypatch.setattr(run, '_load_gateway_config', lambda: cfg)
 +    monkeypatch.setattr(run.GatewayRunner, '_load_reasoning_config', lambda model: {'selected_model': model})
 +    monkeypatch.setattr(run.GatewayRunner, '_load_fallback_model', lambda: None)
-+    monkeypatch.setattr(tools_config, '_get_platform_tools', lambda cfg, platform: ['terminal'])
-+    monkeypatch.setattr(adapter, '_ensure_session_db', lambda: None)
++    monkeypatch.setattr(toolsets, '_get_platform_tools', lambda cfg, platform: ['terminal'])
++    monkeypatch.setattr(adapter, '_ensure_store', lambda: None)
++    monkeypatch.setattr(api_server_store, 'adapter_persistence', lambda adapter: None)
 +    monkeypatch.setattr(adapter._memory_sessions, 'checkout', lambda sid: None)
 +    monkeypatch.setattr(adapter, '_session_model_override_for', lambda key: (
 +        dict(model='session/model', provider='session-provider', api_key='session-key')
@@ -40490,326 +40557,12 @@ index 0000000000..5b687a0d9d
 +
 +if __name__ == "__main__":
 +    unittest.main()
-diff --git a/tests/gateway/test_feishu_multiplex_loop_shim.py b/tests/gateway/test_feishu_multiplex_loop_shim.py
-new file mode 100644
-index 0000000000..ad5d0a2f37
---- /dev/null
-+++ b/tests/gateway/test_feishu_multiplex_loop_shim.py
-@@ -0,0 +1,101 @@
-+"""Feishu's native WS dispatcher isolates multiplexed loops and ping settings.
-+
-+Each worker registers its own loop/connect kwargs in the native thread-local
-+state; the process-wide install must be idempotent and preserve SDK globals
-+for callers outside a WS worker.
-+"""
-+from __future__ import annotations
-+
-+import asyncio
-+import threading
-+from types import SimpleNamespace
-+
-+import pytest
-+from plugins.platforms.feishu import adapter as feishu
-+
-+
-+@pytest.fixture
-+def ws_module(monkeypatch):
-+    # Exercise installation without touching the real SDK singleton.
-+    monkeypatch.setattr(feishu, "_WS_ISOLATION_INSTALLED", False)
-+    monkeypatch.setattr(feishu, "_ws_isolation_state", threading.local())
-+    loop = asyncio.new_event_loop()
-+
-+    class Websockets:
-+        def connect(self, *args, **kwargs):
-+            return ("connected", args, kwargs)
-+
-+        def some_other_attr(self):
-+            return "delegated"
-+
-+    class Client:
-+        async def _receive_message_loop(self):
-+            return None
-+
-+    module = SimpleNamespace(loop=loop, websockets=Websockets(), Client=Client)
-+    try:
-+        yield module
-+    finally:
-+        loop.close()
-+
-+
-+def test_install_routes_loop_and_preserves_websocket_module(ws_module):
-+    fallback, websockets = ws_module.loop, ws_module.websockets
-+    feishu._install_lark_ws_isolation(ws_module)
-+    assert ws_module.loop.create_task.__self__ is fallback
-+    assert ws_module.websockets is websockets
-+    assert ws_module.websockets.some_other_attr() == "delegated"
-+
-+
-+def test_install_is_idempotent(ws_module):
-+    feishu._install_lark_ws_isolation(ws_module)
-+    loop = ws_module.loop
-+    connect = ws_module.websockets.connect
-+    receive = ws_module.Client._receive_message_loop
-+    feishu._install_lark_ws_isolation(ws_module)
-+    assert ws_module.loop is loop
-+    assert ws_module.websockets.connect is connect
-+    assert ws_module.Client._receive_message_loop is receive
-+
-+
-+def test_loop_and_ping_dispatch_resolve_calling_threads_state(ws_module):
-+    feishu._install_lark_ws_isolation(ws_module)
-+    results, errors = {}, []
-+    barrier = threading.Barrier(2, timeout=3)
-+
-+    def worker(tag, interval):
-+        loop = asyncio.new_event_loop()
-+        feishu._ws_isolation_state.loop = loop
-+        feishu._ws_isolation_state.connect_kwargs = {"ping_interval": interval, "ping_timeout": interval + 1}
-+        try:
-+            barrier.wait()
-+            resolved = ws_module.loop.create_task.__self__
-+            kwargs = ws_module.websockets.connect("wss://test")[2]
-+            results[tag] = (id(resolved), id(loop), kwargs)
-+        except BaseException as exc:
-+            errors.append(exc)
-+        finally:
-+            del feishu._ws_isolation_state.loop
-+            del feishu._ws_isolation_state.connect_kwargs
-+            loop.close()
-+
-+    threads = [threading.Thread(target=worker, args=("A", 11)), threading.Thread(target=worker, args=("B", 22))]
-+    for thread in threads:
-+        thread.start()
-+    for thread in threads:
-+        thread.join(timeout=5)
-+    assert not any(thread.is_alive() for thread in threads)
-+    assert not errors
-+    assert results["A"][0] == results["A"][1]
-+    assert results["B"][0] == results["B"][1]
-+    assert results["A"][0] != results["B"][0]
-+    assert results["A"][2] == {"ping_interval": 11, "ping_timeout": 12}
-+    assert results["B"][2] == {"ping_interval": 22, "ping_timeout": 23}
-+
-+
-+def test_connect_preserves_explicit_ping_and_no_worker_defaults(ws_module):
-+    feishu._install_lark_ws_isolation(ws_module)
-+    assert ws_module.websockets.connect("wss://test")[2] == {}
-+    feishu._ws_isolation_state.connect_kwargs = {"ping_interval": 11, "ping_timeout": 22}
-+    assert ws_module.websockets.connect("wss://test")[2] == {"ping_interval": 11, "ping_timeout": 22}
-+    assert ws_module.websockets.connect("wss://test", ping_interval=99)[2] == {"ping_interval": 99, "ping_timeout": 22}
-diff --git a/tests/gateway/test_feishu_qr_async.py b/tests/gateway/test_feishu_qr_async.py
-new file mode 100644
-index 0000000000..a20b11663c
---- /dev/null
-+++ b/tests/gateway/test_feishu_qr_async.py
-@@ -0,0 +1,201 @@
-+"""Non-blocking QR primitives for Feishu/Lark device-code registration.
-+
-+``qr_register()`` blocks in a poll loop, which doesn't fit an HTTP
-+request-response context. ``qr_start()`` + ``qr_poll_once()`` let
-+cloud's SPA endpoints drive the loop themselves.
-+"""
-+from __future__ import annotations
-+
-+from unittest.mock import patch
-+
-+import pytest
-+
-+from plugins.platforms.feishu.adapter import qr_poll_once, qr_start
-+
-+
-+# ---------------------------------------------------------------------------
-+# qr_start
-+# ---------------------------------------------------------------------------
-+
-+
-+def test_qr_start_returns_device_code_and_qr_url():
-+    """The start call must return everything the SPA needs to render
-+    the QR code: device_code (opaque), qr_url (to display), interval
-+    (suggested poll cadence), expire_in (countdown)."""
-+    init_mock = {"supported_auth_methods": ["client_secret"]}
-+    begin_mock = {
-+        "device_code": "dc_xyz",
-+        "user_code": "ABCD-EFGH",
-+        # Feishu's API returns the QR URL under ``verification_uri_complete``;
-+        # _begin_registration reads from that key and appends from/tp params.
-+        "verification_uri_complete": "https://applink.feishu.cn/client/passport/code_login?action=dc_xyz",
-+        "interval": 5,
-+        "expire_in": 600,
-+    }
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.side_effect = [init_mock, begin_mock]
-+        result = qr_start(domain="feishu")
-+    assert result["device_code"] == "dc_xyz"
-+    assert result["user_code"] == "ABCD-EFGH"
-+    assert "applink.feishu.cn" in result["qr_url"]
-+    assert result["interval"] == 5
-+    assert result["expire_in"] == 600
-+    assert result["domain"] == "feishu"
-+
-+
-+def test_qr_start_supports_lark_domain():
-+    """Passing domain='lark' should hit Lark's registration endpoint
-+    (different base URL) — verifies we don't hardcode 'feishu'."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.side_effect = [
-+            {"supported_auth_methods": ["client_secret"]},
-+            {"device_code": "x", "user_code": "u",
-+             "verification_uri_complete": "https://lark.x/y",
-+             "interval": 5, "expire_in": 600},
-+        ]
-+        result = qr_start(domain="lark")
-+    assert result["domain"] == "lark"
-+
-+
-+def test_qr_start_raises_on_unsupported_auth():
-+    """If Feishu's environment doesn't support client_secret auth
-+    (rare misconfiguration), the start call raises with a clear
-+    message rather than silently producing a broken device_code."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {"supported_auth_methods": ["password"]}
-+        with pytest.raises(RuntimeError, match="client_secret"):
-+            qr_start(domain="feishu")
-+
-+
-+def test_qr_start_uses_default_interval_when_server_omits():
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.side_effect = [
-+            {"supported_auth_methods": ["client_secret"]},
-+            {"device_code": "x", "user_code": "u",
-+             "verification_uri_complete": "https://x.y"},
-+        ]
-+        result = qr_start()
-+    assert result["interval"] == 5  # default fallback
-+    assert result["expire_in"] == 600
-+
-+
-+# ---------------------------------------------------------------------------
-+# qr_poll_once
-+# ---------------------------------------------------------------------------
-+
-+
-+def test_qr_poll_pending_returns_pending():
-+    """authorization_pending is the expected state while the user is
-+    still scanning — caller keeps polling."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {"error": "authorization_pending"}
-+        result = qr_poll_once("dc_xyz", domain="feishu")
-+    assert result["status"] == "pending"
-+
-+
-+def test_qr_poll_pending_propagates_detected_domain():
-+    """User's tenant brand is reported mid-flow — caller switches
-+    base URL on next poll if Lark was detected."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {
-+            "error": "authorization_pending",
-+            "user_info": {"tenant_brand": "lark"},
-+        }
-+        result = qr_poll_once("dc_xyz", domain="feishu")
-+    assert result["status"] == "pending"
-+    assert result["domain"] == "lark"
-+
-+
-+def test_qr_poll_completed_returns_creds_with_bot_info():
-+    """When the user confirms, Feishu returns client_id/client_secret.
-+    qr_poll_once also probes /bot/v3/info best-effort to enrich with
-+    bot_name/bot_open_id for the SPA's "Connected — {bot_name}" pill."""
-+    poll_resp = {
-+        "client_id": "cli_provisioned",
-+        "client_secret": "secret_provisioned",
-+        "user_info": {"open_id": "ou_user_who_scanned", "tenant_brand": "feishu"},
-+    }
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post, \
-+         patch("plugins.platforms.feishu.adapter.probe_bot") as mock_probe:
-+        mock_post.return_value = poll_resp
-+        mock_probe.return_value = {
-+            "bot_name": "hermes-personalagent-1",
-+            "bot_open_id": "ou_bot_xyz",
-+        }
-+        result = qr_poll_once("dc_xyz", domain="feishu")
-+    assert result["status"] == "completed"
-+    assert result["creds"]["app_id"] == "cli_provisioned"
-+    assert result["creds"]["app_secret"] == "secret_provisioned"
-+    assert result["creds"]["domain"] == "feishu"
-+    assert result["creds"]["bot_name"] == "hermes-personalagent-1"
-+    assert result["creds"]["bot_open_id"] == "ou_bot_xyz"
-+
-+
-+def test_qr_poll_completed_tolerates_bot_probe_failure():
-+    """probe_bot returning None must not crash the poll — bot_name
-+    falls back to None and the caller can re-probe later."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post, \
-+         patch("plugins.platforms.feishu.adapter.probe_bot") as mock_probe:
-+        mock_post.return_value = {
-+            "client_id": "x", "client_secret": "y",
-+            "user_info": {"open_id": "ou"},
-+        }
-+        mock_probe.return_value = None
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "completed"
-+    assert result["creds"]["bot_name"] is None
-+
-+
-+def test_qr_poll_auto_switches_to_lark_when_tenant_brand_lark():
-+    """If start hit Feishu but the scanning user's tenant is Lark, the
-+    detected domain in the completed creds reflects that — so cloud
-+    saves the right domain into config.yaml."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post, \
-+         patch("plugins.platforms.feishu.adapter.probe_bot") as mock_probe:
-+        mock_post.return_value = {
-+            "client_id": "x", "client_secret": "y",
-+            "user_info": {"tenant_brand": "lark", "open_id": "ou"},
-+        }
-+        mock_probe.return_value = None
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "completed"
-+    assert result["creds"]["domain"] == "lark"
-+    assert result["domain"] == "lark"
-+
-+
-+def test_qr_poll_denied_returns_denied():
-+    """User rejected on phone — distinct from expired so the SPA can
-+    show "您拒绝了授权" instead of "二维码过期"."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {"error": "access_denied"}
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "denied"
-+
-+
-+def test_qr_poll_expired_returns_expired():
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {"error": "expired_token"}
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "expired"
-+
-+
-+def test_qr_poll_unknown_error_returns_error():
-+    """Anything Feishu sends back that isn't pending/completed/denied/
-+    expired surfaces as a structured error (so logs preserve the raw
-+    message for debugging)."""
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.return_value = {"error": "slow_down"}
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "error"
-+    assert "slow_down" in result["message"]
-+
-+
-+def test_qr_poll_handles_transport_failure():
-+    """Network failures during poll shouldn't kill the loop — return
-+    a structured error and let the caller retry."""
-+    from urllib.error import URLError
-+    with patch("plugins.platforms.feishu.adapter._post_registration") as mock_post:
-+        mock_post.side_effect = URLError("connection refused")
-+        result = qr_poll_once("dc", domain="feishu")
-+    assert result["status"] == "error"
-+    assert "transport" in result["message"]
 diff --git a/tests/gateway/test_multiplex_channel_push.py b/tests/gateway/test_multiplex_channel_push.py
 new file mode 100644
-index 0000000000..f349f471eb
+index 0000000000..9edba301dc
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_channel_push.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,187 @@
 +"""Multiplex-aware ``POST /internal/channel/push`` (tenant-prefixed pushes).
 +
 +With multiplex as the default topology the cloud tenant-prefixes every
@@ -40828,6 +40581,32 @@ index 0000000000..f349f471eb
 +
 +from gateway.config import GatewayConfig, Platform, PlatformConfig
 +from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
++
++# v1.0: feishu/weixin left core for catalog plugins. ``Platform("feishu")``
++# resolves only once the plugin registers the platform (as it does in a
++# KaCRM profile), so these tests register both and drop the cached members after.
++_PLUGIN_PLATFORMS = ("feishu", "weixin")
++
++
++@pytest.fixture(autouse=True)
++def _plugin_platforms(monkeypatch):
++    from gateway.platform_registry import platform_registry
++
++    real = platform_registry.is_registered
++    monkeypatch.setattr(platform_registry, "is_registered",
++                        lambda name: name in _PLUGIN_PLATFORMS or real(name))
++    preexisting = {v for v in _PLUGIN_PLATFORMS if v in Platform._value2member_map_}
++    yield
++    for value in _PLUGIN_PLATFORMS:
++        if value in preexisting:
++            continue
++        member = Platform._value2member_map_.pop(value, None)
++        if member is not None:
++            Platform._member_map_.pop(member._name_, None)
++
++
++def _p(name: str) -> Platform:
++    return Platform(name)
 +
 +
 +class _SendResult:
@@ -40915,8 +40694,8 @@ index 0000000000..f349f471eb
 +        default_im = _FakeIMAdapter("default")
 +        tenant_im = _FakeIMAdapter("coder")
 +        adapter = _make_adapter(
-+            {"coder": {Platform.FEISHU: tenant_im}},
-+            {Platform.FEISHU: default_im},
++            {"coder": {_p("feishu"): tenant_im}},
++            {_p("feishu"): default_im},
 +        )
 +        status, body = await _push(adapter, "coder")
 +        assert status == 200
@@ -40930,8 +40709,8 @@ index 0000000000..f349f471eb
 +        default_im = _FakeIMAdapter("default")
 +        tenant_im = _FakeIMAdapter("coder")
 +        adapter = _make_adapter(
-+            {"coder": {Platform.FEISHU: tenant_im}},
-+            {Platform.FEISHU: default_im},
++            {"coder": {_p("feishu"): tenant_im}},
++            {_p("feishu"): default_im},
 +        )
 +        status, body = await _push(adapter, None)
 +        assert status == 200
@@ -40943,7 +40722,7 @@ index 0000000000..f349f471eb
 +    async def test_active_profile_prefix_falls_back_to_peer_adapters(self):
 +        """/p/<active>/ — the owner has no _profile_adapters entry by design."""
 +        default_im = _FakeIMAdapter("default")
-+        adapter = _make_adapter({}, {Platform.FEISHU: default_im})
++        adapter = _make_adapter({}, {_p("feishu"): default_im})
 +        status, body = await _push(adapter, "default")
 +        assert status == 200
 +        assert body["message_id"] == "default-mid"
@@ -40954,7 +40733,7 @@ index 0000000000..f349f471eb
 +        """A served secondary with no adapter map must NOT push through the
 +        default tenant's bot — that would deliver from the wrong identity."""
 +        default_im = _FakeIMAdapter("default")
-+        adapter = _make_adapter({}, {Platform.FEISHU: default_im})
++        adapter = _make_adapter({}, {_p("feishu"): default_im})
 +        status, body = await _push(adapter, "ghost")
 +        assert status == 503
 +        assert body["error"]["code"] == "profile_not_connected"
@@ -40964,8 +40743,8 @@ index 0000000000..f349f471eb
 +    async def test_tenant_missing_platform_503s(self):
 +        tenant_im = _FakeIMAdapter("coder")
 +        adapter = _make_adapter(
-+            {"coder": {Platform.WEIXIN: tenant_im}},
-+            {Platform.FEISHU: _FakeIMAdapter("default")},
++            {"coder": {_p("weixin"): tenant_im}},
++            {_p("feishu"): _FakeIMAdapter("default")},
 +        )
 +        status, body = await _push(adapter, "coder")
 +        assert status == 503
@@ -40973,10 +40752,10 @@ index 0000000000..f349f471eb
 +        assert tenant_im.sent == []
 diff --git a/tests/gateway/test_multiplex_dm_authz.py b/tests/gateway/test_multiplex_dm_authz.py
 new file mode 100644
-index 0000000000..59c47b2f26
+index 0000000000..507b16587c
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_dm_authz.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,155 @@
 +"""Regression tests for the multiplex private-chat (DM) default-allow.
 +
 +Under ``gateway.multiplex_profiles``, a per-profile deployment has no env
@@ -40994,8 +40773,33 @@ index 0000000000..59c47b2f26
 +
 +from unittest.mock import MagicMock
 +
++import pytest
++
 +from gateway.config import GatewayConfig, Platform
 +from gateway.session import SessionSource
++
++
++@pytest.fixture(autouse=True)
++def _dingtalk_platform():
++    """v1.0: DingTalk left core for a catalog plugin, so ``Platform("dingtalk")``
++    and its allowlist env names exist only once the plugin registers its
++    ``PlatformEntry`` (as it does in a KaCRM profile). Register a stand-in entry
++    carrying the plugin's authz fields (``dingtalk/gateway_env.py::AUTHZ``)."""
++    from gateway.platform_registry import PlatformEntry, platform_registry
++
++    preexisting = platform_registry.get("dingtalk") is not None
++    if not preexisting:
++        platform_registry.register(PlatformEntry(
++            name="dingtalk", label="DingTalk", adapter_factory=lambda cfg: None,
++            check_fn=lambda: True, source="builtin",
++            allowed_users_env="DINGTALK_ALLOWED_USERS", allow_all_env="DINGTALK_ALLOW_ALL_USERS",
++        ))
++    yield
++    if not preexisting:
++        platform_registry.unregister("dingtalk")
++        member = Platform._value2member_map_.pop("dingtalk", None)
++        if member is not None:
++            Platform._member_map_.pop(member._name_, None)
 +
 +
 +def _clear_auth_env(monkeypatch) -> None:
@@ -41039,7 +40843,7 @@ index 0000000000..59c47b2f26
 +    runner = _make_runner(monkeypatch, multiplex=True)
 +
 +    source = SessionSource(
-+        platform=Platform.DINGTALK,
++        platform=Platform("dingtalk"),
 +        user_id="random-colleague-999",
 +        chat_id="dm-chat",
 +        user_name="colleague",
@@ -41055,7 +40859,7 @@ index 0000000000..59c47b2f26
 +    runner = _make_runner(monkeypatch, multiplex=True)
 +
 +    source = SessionSource(
-+        platform=Platform.DINGTALK,
++        platform=Platform("dingtalk"),
 +        user_id="member-123",
 +        chat_id="group-chat",
 +        user_name="member",
@@ -41072,7 +40876,7 @@ index 0000000000..59c47b2f26
 +    monkeypatch.setenv("DINGTALK_ALLOWED_USERS", "someone-else")
 +
 +    source = SessionSource(
-+        platform=Platform.DINGTALK,
++        platform=Platform("dingtalk"),
 +        user_id="not-listed",
 +        chat_id="dm-chat",
 +        user_name="stranger",
@@ -41081,6 +40885,16 @@ index 0000000000..59c47b2f26
 +    )
 +
 +    assert runner._is_user_authorized(source) is False
++    # Positive control: the allowlist is actually consulted (a listed user passes).
++    listed = SessionSource(
++        platform=Platform("dingtalk"),
++        user_id="someone-else",
++        chat_id="dm-chat",
++        user_name="listed",
++        chat_type="dm",
++        profile="coder",
++    )
++    assert runner._is_user_authorized(listed) is True
 +
 +
 +def test_non_multiplex_dm_no_allowlist_unchanged(monkeypatch):
@@ -41088,7 +40902,7 @@ index 0000000000..59c47b2f26
 +    runner = _make_runner(monkeypatch, multiplex=False)
 +
 +    source = SessionSource(
-+        platform=Platform.DINGTALK,
++        platform=Platform("dingtalk"),
 +        user_id="owner-123",
 +        chat_id="dm-chat",
 +        user_name="owner",
@@ -41099,10 +40913,10 @@ index 0000000000..59c47b2f26
 +    assert runner._is_user_authorized(source) is False
 diff --git a/tests/gateway/test_multiplex_executor_isolation.py b/tests/gateway/test_multiplex_executor_isolation.py
 new file mode 100644
-index 0000000000..91f6a1220d
+index 0000000000..23212df838
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_executor_isolation.py
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,103 @@
 +"""Multiplex executor isolation: adapters must not use the default executor.
 +
 +Under single-process multiplex (N profiles share one process + one default
@@ -41118,127 +40932,19 @@ index 0000000000..91f6a1220d
 +default executor (``None``). This test locks in that the hot offload paths pass
 +an adapter-owned executor (not ``None``) and that those executors are shut down
 +on disconnect so no threads leak.
++
++v1.0: Feishu left core for a catalog plugin; its receive-loop isolation (now
++upstream's adapter-owned ``_sdk_executor``) is covered by KaCRM's
++``tests/channel_plugins/test_feishu_executor_isolation.py``.
 +"""
 +from __future__ import annotations
 +
 +import asyncio
 +import concurrent.futures
 +import threading
-+from types import SimpleNamespace
-+from unittest.mock import MagicMock, patch
++from unittest.mock import patch
 +
 +import pytest
-+
-+
-+# ---------------------------------------------------------------------------
-+# Feishu WebSocket receive loop
-+# ---------------------------------------------------------------------------
-+
-+
-+def _bare_feishu_adapter():
-+    """A FeishuAdapter with only the executor/ws fields wired (no __init__)."""
-+    from plugins.platforms.feishu.adapter import FeishuAdapter
-+
-+    adapter = object.__new__(FeishuAdapter)
-+    adapter._app_id = "cli_test"
-+    adapter._app_secret = "secret"
-+    adapter._domain_name = "feishu"
-+    adapter._ws_executor = None
-+    adapter._ws_executor_lock = threading.Lock()
-+    return adapter
-+
-+
-+class _FakeLoop:
-+    """Minimal loop stand-in that records the executor passed to run_in_executor."""
-+
-+    def __init__(self):
-+        self.captured_executor = "UNSET"
-+
-+    def is_closed(self):
-+        return False
-+
-+    def run_in_executor(self, executor, func, *args):
-+        self.captured_executor = executor
-+        fut = asyncio.get_event_loop().create_future()
-+        fut.set_result(None)
-+        return fut
-+
-+
-+def test_ws_executor_getter_creates_dedicated_pool():
-+    adapter = _bare_feishu_adapter()
-+    executor = adapter._get_ws_executor()
-+    assert isinstance(executor, concurrent.futures.ThreadPoolExecutor)
-+    # Same instance returned while alive.
-+    assert adapter._get_ws_executor() is executor
-+    adapter._shutdown_ws_executor()
-+
-+
-+def test_ws_executor_shutdown_clears_reference():
-+    adapter = _bare_feishu_adapter()
-+    ex = adapter._get_ws_executor()
-+    adapter._shutdown_ws_executor()
-+    assert getattr(ex, "_shutdown", False) is True
-+    assert adapter._ws_executor is None
-+    # Idempotent.
-+    adapter._shutdown_ws_executor()
-+
-+
-+@pytest.mark.asyncio
-+async def test_connect_websocket_uses_owned_executor_not_default():
-+    """Starting the ws receive client must pass an adapter-owned executor, not None."""
-+    adapter = _bare_feishu_adapter()
-+    fake_loop = _FakeLoop()
-+    adapter._loop = fake_loop
-+
-+    async def _noop():
-+        return None
-+
-+    adapter._hydrate_bot_identity = _noop
-+    adapter._build_lark_client = MagicMock(return_value=MagicMock())
-+    adapter._build_event_handler = MagicMock(return_value=MagicMock())
-+
-+    with patch("plugins.platforms.feishu.adapter.FEISHU_WEBSOCKET_AVAILABLE", True), \
-+         patch("plugins.platforms.feishu.adapter.FeishuWSClient", MagicMock()):
-+        await adapter._connect_websocket()
-+
-+    # The receive loop must NOT run on the default executor (None).
-+    assert fake_loop.captured_executor is not None
-+    assert fake_loop.captured_executor is adapter._ws_executor
-+    assert isinstance(fake_loop.captured_executor, concurrent.futures.ThreadPoolExecutor)
-+    adapter._shutdown_ws_executor()
-+
-+
-+@pytest.mark.asyncio
-+async def test_feishu_disconnect_shuts_down_ws_executor():
-+    """A real disconnect must shut the ws executor down (no leaked threads)."""
-+    adapter = _bare_feishu_adapter()
-+    ws_executor = adapter._get_ws_executor()
-+
-+    # Wire only the fields disconnect touches; stub the heavy collaborators.
-+    adapter._running = True
-+    adapter._ws_supervisor = None
-+    adapter._pending_text_batch_tasks = {}
-+    adapter._pending_media_batch_tasks = {}
-+    adapter._pending_text_batches = {}
-+    adapter._pending_text_batch_counts = {}
-+    adapter._pending_media_batches = {}
-+    adapter._ws_client = None
-+    adapter._ws_thread_loop = None
-+    adapter._ws_future = None
-+    adapter._webhook_runner = None
-+    adapter._sdk_executor_lock = None  # _shutdown_sdk_executor returns early
-+    adapter._persist_seen_message_ids = lambda: None
-+    adapter._mark_disconnected = lambda: None
-+
-+    async def _noop():
-+        return None
-+
-+    adapter._release_app_lock = _noop
-+
-+    await adapter.disconnect()
-+
-+    assert getattr(ws_executor, "_shutdown", False) is True
-+    assert adapter._ws_executor is None
 +
 +
 +# ---------------------------------------------------------------------------
@@ -41316,18 +41022,26 @@ index 0000000000..91f6a1220d
 +    adapter._shutdown_io_executor()
 diff --git a/tests/gateway/test_multiplex_hot_reload.py b/tests/gateway/test_multiplex_hot_reload.py
 new file mode 100644
-index 0000000000..645a53949d
+index 0000000000..85557201f6
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_hot_reload.py
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,142 @@
 +"""Multiplex hot-reload: reload one profile's IM adapters in place.
 +
-+``GatewayRunner.reload_profile_adapters`` must:
-+  - disconnect + clear the target profile's existing adapters, then reconnect
-+    them via the same startup path (``_start_one_profile_adapters``);
++``GatewayRunner.reload_profile_adapters`` (KaCRM, behind
++``POST /internal/profiles/{profile}/reload-adapters``) must:
 +  - refuse the active/default profile (its adapters are owned by the shared
 +    gateway) by raising ``ValueError`` so the HTTP layer can 409;
-+  - never touch other profiles' adapter maps.
++  - rescan served profiles first when the target is not served yet (a profile
++    the cloud just created), then apply the profile's platform diff through
++    upstream's per-profile reconcile (``reconcile_profile_platforms``);
++  - raise when the reconcile refuses, and return the live adapter count.
++
++Since v1.0.4 the disconnect/reconnect mechanics (retire only changed platforms,
++drain their in-flight turns, cancel queued reconnects, release the profile's own
++claims before the rebuild, never touch other profiles) belong to upstream's
++platform reconcile and are covered by its tests; the end-to-end bind/rebind/
++unbind path on a real runner is in ``test_cloud_v0216_integration.py``.
 +
 +The runner is built with ``__new__`` (skipping the heavy __init__) and only the
 +attributes the method touches are set, so no real gateway/adapters are created.
@@ -41374,50 +41088,56 @@ index 0000000000..645a53949d
 +    return profiles
 +
 +
++def _stub_reconcile(monkeypatch, runner, *, receipt=None, live=1):
++    calls: list = []
++
++    async def fake_served(*, reason):
++        calls.append(("served", reason))
++        runner._served_profile_homes["alice"] = Path("/tmp/alice-home")
++        return {}
++
++    async def fake_platforms(profile_name, *, reason):
++        calls.append(("platforms", profile_name, reason))
++        runner._profile_adapters[profile_name] = {f"p{i}": _FakeAdapter(str(i)) for i in range(live)}
++        return receipt if receipt is not None else {"applied": True, "profile": profile_name}
++
++    monkeypatch.setattr(runner, "reconcile_served_profiles", fake_served)
++    monkeypatch.setattr(runner, "reconcile_profile_platforms", fake_platforms)
++    return calls
++
++
 +@pytest.mark.asyncio
-+async def test_reload_disconnects_and_reconnects(monkeypatch, patched_profiles):
++async def test_reload_applies_the_profiles_platform_reconcile(monkeypatch, patched_profiles):
 +    runner = _make_runner()
-+
-+    # Two live fake adapters for alice, keyed by a platform-ish sentinel.
-+    ad1, ad2 = _FakeAdapter("a1"), _FakeAdapter("a2")
-+    runner._profile_adapters["alice"] = {"feishu": ad1, "telegram": ad2}
-+
-+    disconnected: list = []
-+
-+    async def fake_disconnect(adapter, platform):
-+        disconnected.append((adapter, platform))
-+
-+    start_calls: list = []
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        start_calls.append((profile_name, profile_home, claimed))
-+        # Swap-then-disconnect contract: write the fresh adapters into the
-+        # scratch target_map; the reload swaps it in and disconnects old.
-+        dest = (
-+            target_map
-+            if target_map is not None
-+            else runner._profile_adapters.setdefault(profile_name, {})
-+        )
-+        dest["feishu"] = _FakeAdapter("new")
-+        if stats is not None:
-+            stats["attempted"] = 1
-+        return 1
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
++    runner._served_profile_homes = {"default": Path("/tmp/default-home"), "alice": Path("/tmp/alice-home")}
++    calls = _stub_reconcile(monkeypatch, runner, live=2)
 +
 +    connected = await runner.reload_profile_adapters("alice")
 +
-+    # Old adapters were both disconnected.
-+    assert {a for a, _ in disconnected} == {ad1, ad2}
-+    # Reconnect ran once, for alice, with the resolved home.
-+    assert len(start_calls) == 1
-+    assert start_calls[0][0] == "alice"
-+    assert start_calls[0][1] == Path("/tmp/alice-home")
-+    # Return value propagates the reconnect count.
++    assert calls == [("platforms", "alice", "kacrm-reload-adapters")]
++    assert connected == 2
++
++
++@pytest.mark.asyncio
++async def test_reload_rescans_a_profile_not_served_yet(monkeypatch, patched_profiles):
++    runner = _make_runner()
++    runner._served_profile_homes = {"default": Path("/tmp/default-home")}
++    calls = _stub_reconcile(monkeypatch, runner)
++
++    connected = await runner.reload_profile_adapters("alice")
++
++    assert calls == [("served", "kacrm-reload-adapters"), ("platforms", "alice", "kacrm-reload-adapters")]
 +    assert connected == 1
++
++
++@pytest.mark.asyncio
++async def test_reload_raises_when_the_reconcile_refuses(monkeypatch, patched_profiles):
++    runner = _make_runner()
++    runner._served_profile_homes = {"default": Path("/tmp/default-home")}
++    _stub_reconcile(monkeypatch, runner, receipt={"applied": False, "error": "gateway is not running yet"})
++
++    with pytest.raises(RuntimeError, match="not running"):
++        await runner.reload_profile_adapters("alice")
 +
 +
 +@pytest.mark.asyncio
@@ -41448,58 +41168,6 @@ index 0000000000..645a53949d
 +
 +    with pytest.raises(ValueError):
 +        await runner.reload_profile_adapters("alice")
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_leaves_other_profiles_untouched(monkeypatch, patched_profiles):
-+    runner = _make_runner()
-+    bob_map = {"telegram": _FakeAdapter("bob")}
-+    runner._profile_adapters["alice"] = {"feishu": _FakeAdapter("alice")}
-+    runner._profile_adapters["bob"] = bob_map
-+
-+    async def fake_disconnect(adapter, platform):
-+        return None
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        return 0
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    await runner.reload_profile_adapters("alice")
-+
-+    # bob's adapter map object is untouched.
-+    assert runner._profile_adapters["bob"] is bob_map
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_cancels_pending_reconnect(monkeypatch, patched_profiles):
-+    import asyncio
-+
-+    runner = _make_runner()
-+    runner._profile_adapters["alice"] = {}
-+
-+    async def _never():
-+        await asyncio.sleep(3600)
-+
-+    pending_task = asyncio.ensure_future(_never())
-+    runner._profile_failed_platforms["alice"] = {"feishu": pending_task}
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        return 0
-+
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    await runner.reload_profile_adapters("alice")
-+    await asyncio.sleep(0)  # let the cancellation propagate
-+
-+    assert pending_task.cancelled()
-+    # The profile's pending map was cleared.
-+    assert "alice" not in runner._profile_failed_platforms
 diff --git a/tests/gateway/test_multiplex_identity_per_turn.py b/tests/gateway/test_multiplex_identity_per_turn.py
 new file mode 100644
 index 0000000000..3f8fc5b521
@@ -41777,10 +41445,10 @@ index 0000000000..3f8fc5b521
 +    assert calls == ["alice", "bob"]
 diff --git a/tests/gateway/test_multiplex_identity_resolution.py b/tests/gateway/test_multiplex_identity_resolution.py
 new file mode 100644
-index 0000000000..2e786e7417
+index 0000000000..7d79db0812
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_identity_resolution.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,170 @@
 +"""Multiplex identity resolution: module-level HERMES_HOME-derived paths must
 +resolve per profile at CALL time, not freeze onto the import-time profile.
 +
@@ -41797,10 +41465,12 @@ index 0000000000..2e786e7417
 +override scopes and asserts each resolves to its OWN profile home. A frozen
 +module-level constant would return the first profile's path inside the second
 +scope — exactly the cross-tenant leak these fixes close.
++
++v1.0: the Feishu comment-rules checks moved with the Feishu plugin to KaCRM's
++``tests/channel_plugins/test_feishu_identity_resolution.py``.
 +"""
 +
 +import contextlib
-+import json
 +from pathlib import Path
 +
 +from hermes_constants import set_hermes_home_override, reset_hermes_home_override
@@ -41936,61 +41606,13 @@ index 0000000000..2e786e7417
 +
 +
 +# ---------------------------------------------------------------------------
-+# 7. plugins/platforms/feishu/feishu_comment_rules.py
-+#    (paths AND the mtime-cache key must follow the current profile)
++# 7. terminal_backends/modal.py
++#    (v1.0 moved tools/environments/* to terminal_backends/; the Singularity
++#    backend left core for a catalog plugin KaCRM does not ship.)
 +# ---------------------------------------------------------------------------
-+
-+def test_feishu_comment_rules_paths_resolve_per_scope(tmp_path):
-+    import plugins.platforms.feishu.feishu_comment_rules as m
-+
-+    a, b = _two_homes(tmp_path)
-+    with _scope(a):
-+        assert m._rules_file() == a / "feishu_comment_rules.json"
-+        assert m._pairing_file() == a / "feishu_comment_pairing.json"
-+    with _scope(b):
-+        assert m._rules_file() == b / "feishu_comment_rules.json"
-+        assert m._pairing_file() == b / "feishu_comment_pairing.json"
-+
-+
-+def test_feishu_comment_rules_cache_keyed_per_scope(tmp_path):
-+    """The mtime cache must be per-profile-path, not a single frozen-path cache."""
-+    import plugins.platforms.feishu.feishu_comment_rules as m
-+
-+    a, b = _two_homes(tmp_path)
-+    # Native _MtimeCache shares an object, but keys its entries by the live
-+    # resolved path. Equal mtimes must still yield separate tenant data.
-+    import os
-+    for home, peer in ((a, "ou_a"), (b, "ou_b")):
-+        path = home / "feishu_comment_pairing.json"
-+        path.write_text(json.dumps({"approved": {peer: {"name": peer}}}))
-+        os.utime(path, (1700000000, 1700000000))
-+    with _scope(a):
-+        assert m.pairing_list() == {"ou_a": {"name": "ou_a"}}
-+    with _scope(b):
-+        assert m.pairing_list() == {"ou_b": {"name": "ou_b"}}
-+        m.pairing_add("ou_new")
-+    with _scope(a):
-+        assert m.pairing_list() == {"ou_a": {"name": "ou_a"}}
-+    with _scope(b):
-+        assert set(m.pairing_list()) == {"ou_b", "ou_new"}
-+
-+
-+# ---------------------------------------------------------------------------
-+# 8. tools/environments/singularity.py  and  tools/environments/modal.py
-+# ---------------------------------------------------------------------------
-+
-+def test_singularity_snapshot_store_resolves_per_scope(tmp_path):
-+    import tools.environments.singularity as m
-+
-+    a, b = _two_homes(tmp_path)
-+    with _scope(a):
-+        assert m._snapshot_store() == a / "singularity_snapshots.json"
-+    with _scope(b):
-+        assert m._snapshot_store() == b / "singularity_snapshots.json"
-+
 +
 +def test_modal_snapshot_store_resolves_per_scope(tmp_path):
-+    import tools.environments.modal as m
++    import terminal_backends.modal as m
 +
 +    a, b = _two_homes(tmp_path)
 +    with _scope(a):
@@ -41999,21 +41621,23 @@ index 0000000000..2e786e7417
 +        assert m._snapshot_store() == b / "modal_snapshots.json"
 diff --git a/tests/gateway/test_multiplex_loop_offload.py b/tests/gateway/test_multiplex_loop_offload.py
 new file mode 100644
-index 0000000000..df0128856b
+index 0000000000..f58e0b3ee5
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_loop_offload.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,149 @@
 +"""Blocking multiplex work executes outside the shared event-loop thread.
 +
 +Drive the current native call sites and inspect the thread executing each
 +blocking collaborator. Inline disk/SQL/CPU work fails these behavioral checks,
 +without depending on private helper names or source formatting.
++
++v1.0: WeCom/Feishu left core for catalog plugins; their offload checks (B3, B4)
++live in KaCRM's ``tests/channel_plugins/test_channel_loop_offload.py``.
 +"""
 +import asyncio
 +import json
 +import sys
 +import threading
-+from pathlib import Path
 +from types import SimpleNamespace
 +from unittest.mock import AsyncMock
 +
@@ -42027,59 +41651,6 @@ index 0000000000..df0128856b
 +    return MessageEvent(text="question", message_id="in-1", source=SessionSource(
 +        platform=Platform.TELEGRAM, chat_id="chat", chat_type="dm", user_id="user",
 +    ), **kwargs)
-+
-+
-+def _wecom():
-+    from gateway.config import PlatformConfig
-+    from plugins.platforms.wecom.adapter import WeComAdapter
-+    return WeComAdapter(PlatformConfig(enabled=True, extra={"bot_id": "b", "secret": "s"}))
-+
-+
-+class TestB3WecomMediaOffload:
-+    @pytest.mark.asyncio
-+    async def test_load_outbound_media_does_not_block_loop(self, tmp_path, monkeypatch):
-+        media = tmp_path / "pic.png"
-+        media.write_bytes(b"seed")
-+        loop_thread, reads = threading.get_ident(), []
-+        real_read = Path.read_bytes
-+
-+        def read(path):
-+            reads.append(threading.get_ident())
-+            return real_read(path)
-+
-+        monkeypatch.setattr(Path, "read_bytes", read)
-+        data, _ctype, name = await _wecom()._load_outbound_media(str(media))
-+        assert data == b"seed"
-+        assert name == "pic.png"
-+        assert reads and all(thread != loop_thread for thread in reads)
-+
-+    @pytest.mark.asyncio
-+    async def test_upload_media_md5_is_offloaded(self, monkeypatch):
-+        from plugins.platforms.wecom import media
-+        adapter = _wecom()
-+        loop_thread, hashes, requests = threading.get_ident(), [], []
-+        md5 = media.hashlib.md5
-+        payload = b"media payload"
-+        expected = md5(payload).hexdigest()
-+
-+        def hash_payload(data):
-+            hashes.append(threading.get_ident())
-+            return md5(data)
-+
-+        async def request(command, body, label):
-+            requests.append(body)
-+            if label == "media upload init":
-+                return {"body": {"upload_id": "upload"}}
-+            if label == "media upload finish":
-+                return {"body": {"media_id": "media", "type": "image"}}
-+            return {"body": {}}
-+
-+        monkeypatch.setattr(media.hashlib, "md5", hash_payload)
-+        monkeypatch.setattr(adapter, "_checked_request", request)
-+        result = await adapter._upload_media_bytes(payload, "image", "pic.png")
-+        assert requests[0]["md5"] == expected
-+        assert result["media_id"] == "media"
-+        assert hashes and all(thread != loop_thread for thread in hashes)
 +
 +
 +class TestB1LedgerOffload:
@@ -42148,43 +41719,6 @@ index 0000000000..df0128856b
 +        assert extracts[0][0] != loop_thread
 +
 +
-+class TestB4FeishuImageReadOffload:
-+    @pytest.mark.asyncio
-+    async def test_image_read_offloaded(self, tmp_path, monkeypatch):
-+        from gateway.config import PlatformConfig
-+        from plugins.platforms.feishu.adapter import FeishuAdapter
-+        adapter = FeishuAdapter(PlatformConfig())
-+        image = tmp_path / "pic.png"
-+        image.write_bytes(b"image bytes")
-+        loop_thread, reads, uploads = threading.get_ident(), [], []
-+        real_read = Path.read_bytes
-+
-+        def read(path):
-+            reads.append(threading.get_ident())
-+            return real_read(path)
-+
-+        def upload(body):
-+            uploads.append(body["image"].getvalue())
-+            return {"image_key": "key"}
-+
-+        adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(image=SimpleNamespace(create=upload))))
-+        monkeypatch.setattr(Path, "read_bytes", read)
-+        monkeypatch.setattr(adapter, "_build_image_upload_body", lambda **kwargs: kwargs)
-+        monkeypatch.setattr(adapter, "_build_image_upload_request", lambda body: body)
-+        monkeypatch.setattr(adapter, "_extract_response_field", lambda response, key: response[key])
-+        send = AsyncMock(return_value=SimpleNamespace(success=True))
-+        monkeypatch.setattr(adapter, "_send_uploaded_key", send)
-+        monkeypatch.setattr(adapter, "_finalize_send_result", lambda response, error: response)
-+        try:
-+            result = await adapter.send_image_file("chat", str(image))
-+            assert result.success
-+            assert uploads == [b"image bytes"]
-+            assert reads and all(thread != loop_thread for thread in reads)
-+            assert send.call_args.kwargs["key_payload"] == {"image_key": "key"}
-+        finally:
-+            adapter._shutdown_sdk_executor()
-+
-+
 +class TestB5TurnMetaOffload:
 +    @pytest.mark.asyncio
 +    async def test_set_turn_meta_offloaded(self, monkeypatch):
@@ -42198,7 +41732,9 @@ index 0000000000..df0128856b
 +        def set_meta(session, meta):
 +            writes.append((threading.get_ident(), session, meta))
 +
-+        agent = SimpleNamespace(_session_db=SimpleNamespace(set_turn_meta=set_meta), _api_call_count=2, _tool_durations={"tool": 1})
++        # v1.0: ``set_turn_meta`` lives on the store's ``messages`` repository (KaCRM postgres backend).
++        store = SimpleNamespace(messages=SimpleNamespace(set_turn_meta=set_meta))
++        agent = SimpleNamespace(persistence=store, _api_call_count=2, _tool_durations={"tool": 1})
 +        completed = asyncio.get_running_loop().create_future()
 +        completed.set_result(({"final_response": "reply"}, {}))
 +        queue = asyncio.Queue()
@@ -42240,10 +41776,10 @@ index 0000000000..df0128856b
 +        assert probes[0][1]["configured_model"] == "test/model"
 diff --git a/tests/gateway/test_multiplex_reload_swap.py b/tests/gateway/test_multiplex_reload_swap.py
 new file mode 100644
-index 0000000000..dfac720724
+index 0000000000..abca146865
 --- /dev/null
 +++ b/tests/gateway/test_multiplex_reload_swap.py
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,112 @@
 +"""Regression tests for two multiplex gateway bugs found in review.
 +
 +R2-2 (HIGH) — ``_resolve_profile_home_for_source`` must NOT fall back to the
@@ -42255,14 +41791,17 @@ index 0000000000..dfac720724
 +must raise ``ProfileResolutionError`` so the turn fails closed. When multiplex
 +is OFF the legacy ``get_hermes_home()`` fallback is preserved byte-for-byte.
 +
-+R3-2 (MEDIUM) — ``reload_profile_adapters`` must swap the freshly-connected
-+adapters into ``_profile_adapters[profile]`` BEFORE disconnecting the old ones
-+(swap-then-disconnect), so an in-flight final delivery in the reload window
-+always resolves a live adapter instead of hitting an empty map and falling back
-+to the closing (feishu ``_sdk_executor_closing``) adapter. The rebuilt
-+``claimed`` de-dup map must EXCLUDE this profile's own old adapters (their
-+tokens are about to be released) or the same-token new adapter would
-+self-conflict and refuse to connect.
++R3-2 (MEDIUM) — the reload swap-then-disconnect tests that lived here were
++removed with the v1.0.4 upgrade. ``reload_profile_adapters`` now delegates to
++upstream's per-profile platform reconcile, which solves the same problems
++differently: a retired adapter first drains the in-flight turns it answers
++(``_await_adapter_turns``) so a final delivery never hits a closing adapter, the
++profile's own claims leave ``claimed`` before its rebuild so a same-token
++restart is not a self-conflict (upstream
++``test_secondary_restart_is_not_refused_as_a_duplicate_of_itself``), and only
++platforms whose build inputs changed are touched, so a reload with unchanged
++credentials no longer bounces a live bot. See ``test_multiplex_hot_reload.py``
++and ``test_cloud_v0216_integration.py`` for the KaCRM reload contract.
 +"""
 +from __future__ import annotations
 +
@@ -42278,20 +41817,6 @@ index 0000000000..dfac720724
 +# ─────────────────────────────────────────────────────────────────────────
 +# Shared helpers
 +# ─────────────────────────────────────────────────────────────────────────
-+class _FakeAdapter:
-+    def __init__(self, name: str):
-+        self.name = name
-+        self.closing = False
-+
-+
-+def _make_runner():
-+    runner = GatewayRunner.__new__(GatewayRunner)
-+    runner.adapters = {}
-+    runner._profile_adapters = {}
-+    runner._profile_failed_platforms = {}
-+    return runner
-+
-+
 +def _src(profile="bob"):
 +    return SimpleNamespace(
 +        profile=profile,
@@ -42309,22 +41834,6 @@ index 0000000000..dfac720724
 +        yield set_multiplex_active
 +    finally:
 +        set_multiplex_active(prev)
-+
-+
-+@pytest.fixture
-+def patched_profiles(monkeypatch):
-+    import hermes_cli.profiles as profiles
-+
-+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "default")
-+    monkeypatch.setattr(
-+        profiles,
-+        "profiles_to_serve",
-+        lambda multiplex=False: [("alice", Path("/tmp/alice-home"))],
-+    )
-+    monkeypatch.setattr(
-+        profiles, "get_profile_dir", lambda name: Path(f"/tmp/{name}-home")
-+    )
-+    return profiles
 +
 +
 +# ─────────────────────────────────────────────────────────────────────────
@@ -42383,197 +41892,6 @@ index 0000000000..dfac720724
 +    runner = GatewayRunner.__new__(GatewayRunner)
 +    result = runner._resolve_profile_home_for_source(_src("bob"))
 +    assert result == Path("/tmp/bob")
-+
-+
-+# ─────────────────────────────────────────────────────────────────────────
-+# R3-2 — reload swap-then-disconnect
-+# ─────────────────────────────────────────────────────────────────────────
-+@pytest.mark.asyncio
-+async def test_reload_swaps_new_before_disconnecting_old(monkeypatch, patched_profiles):
-+    runner = _make_runner()
-+    old = _FakeAdapter("old")
-+    runner._profile_adapters["alice"] = {"feishu": old}
-+
-+    events: list = []
-+
-+    async def fake_disconnect(adapter, platform):
-+        # At disconnect time the NEW adapter must already be published so an
-+        # in-flight delivery never sees an empty/closing map.
-+        current = runner._profile_adapters["alice"].get(platform)
-+        events.append(("disconnect", adapter.name, current.name if current else None))
-+        adapter.closing = True
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        # Old adapter stays live in the registry throughout the rebuild.
-+        assert runner._profile_adapters["alice"].get("feishu") is old
-+        assert not old.closing
-+        new = _FakeAdapter("new")
-+        events.append(("connect", new.name))
-+        target_map["feishu"] = new
-+        if stats is not None:
-+            stats["attempted"] = 1
-+        return 1
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    connected = await runner.reload_profile_adapters("alice")
-+
-+    assert connected == 1
-+    kinds = [e[0] for e in events]
-+    assert "connect" in kinds and "disconnect" in kinds
-+    # new adapter connected BEFORE old adapter disconnected.
-+    assert kinds.index("connect") < kinds.index("disconnect")
-+    # At the disconnect point the map already served the NEW adapter.
-+    disc = next(e for e in events if e[0] == "disconnect")
-+    assert disc == ("disconnect", "old", "new")
-+    # Final map holds only the fresh adapter; old was torn down.
-+    assert runner._profile_adapters["alice"]["feishu"].name == "new"
-+    assert old.closing is True
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_map_always_has_live_adapter_across_swap(
-+    monkeypatch, patched_profiles
-+):
-+    """Assert the invariant directly: at no observed point does the profile's
-+    map serve a closing/None adapter for the platform being reloaded."""
-+    runner = _make_runner()
-+    old = _FakeAdapter("old")
-+    runner._profile_adapters["alice"] = {"feishu": old}
-+    observations: list = []
-+
-+    def _snapshot():
-+        # Record (present, closing) of the served adapter AT THIS INSTANT so a
-+        # later disconnect of the old adapter can't retroactively fail the check.
-+        cur = runner._profile_adapters["alice"].get("feishu")
-+        observations.append((cur is not None, bool(cur and cur.closing)))
-+
-+    async def fake_disconnect(adapter, platform):
-+        _snapshot()
-+        adapter.closing = True
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        _snapshot()
-+        target_map["feishu"] = _FakeAdapter("new")
-+        if stats is not None:
-+            stats["attempted"] = 1
-+        return 1
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    await runner.reload_profile_adapters("alice")
-+
-+    # At every observed instant the map served a live, non-closing adapter.
-+    assert observations, "expected at least one observation"
-+    for present, closing in observations:
-+        assert present is True
-+        assert closing is False
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_claimed_excludes_own_old_adapter(monkeypatch, patched_profiles):
-+    runner = _make_runner()
-+    old = _FakeAdapter("old")
-+    runner._profile_adapters["alice"] = {"feishu": old}
-+    # Also give an unrelated profile the SAME token to prove only THIS profile's
-+    # old adapter is excluded, not every same-token adapter.
-+    other = _FakeAdapter("carol-feishu")
-+    runner._profile_adapters["carol"] = {"telegram": other}
-+
-+    def fp(adapter):
-+        return {id(old): "TOKEN", id(other): "OTHER"}.get(id(adapter))
-+
-+    monkeypatch.setattr(runner, "_adapter_credential_fingerprint", fp)
-+
-+    seen: dict = {}
-+
-+    async def fake_disconnect(adapter, platform):
-+        pass
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        seen["claimed"] = dict(claimed)
-+        target_map["feishu"] = _FakeAdapter("new")
-+        if stats is not None:
-+            stats["attempted"] = 1
-+        return 1
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    await runner.reload_profile_adapters("alice")
-+
-+    # This profile's own old token is NOT pre-claimed (it's about to release it),
-+    # so the same-token new adapter can connect.
-+    assert ("feishu", "TOKEN") not in seen["claimed"]
-+    # Another profile's token IS still claimed (must not double-poll it).
-+    assert seen["claimed"].get(("telegram", "OTHER")) == "carol"
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_keeps_old_when_all_new_connects_fail(
-+    monkeypatch, patched_profiles
-+):
-+    runner = _make_runner()
-+    old = _FakeAdapter("old")
-+    runner._profile_adapters["alice"] = {"feishu": old}
-+    disconnected: list = []
-+
-+    async def fake_disconnect(adapter, platform):
-+        disconnected.append(adapter)
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        # Attempted one platform but connected none (network failure).
-+        if stats is not None:
-+            stats["attempted"] = 1
-+        return 0
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    connected = await runner.reload_profile_adapters("alice")
-+
-+    assert connected == 0
-+    # Old adapter kept live (never disconnected) — profile is never adapter-less.
-+    assert runner._profile_adapters["alice"]["feishu"] is old
-+    assert old not in disconnected
-+
-+
-+@pytest.mark.asyncio
-+async def test_reload_unbind_drops_old_adapters(monkeypatch, patched_profiles):
-+    """Fresh config enables no adapters (unbind): swap to empty, disconnect old."""
-+    runner = _make_runner()
-+    old = _FakeAdapter("old")
-+    runner._profile_adapters["alice"] = {"feishu": old}
-+    disconnected: list = []
-+
-+    async def fake_disconnect(adapter, platform):
-+        disconnected.append(adapter)
-+
-+    async def fake_start_one(
-+        profile_name, profile_home, claimed, target_map=None, stats=None
-+    ):
-+        # Nothing to connect — no platforms enabled.
-+        if stats is not None:
-+            stats["attempted"] = 0
-+        return 0
-+
-+    monkeypatch.setattr(runner, "_safe_adapter_disconnect", fake_disconnect)
-+    monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
-+
-+    await runner.reload_profile_adapters("alice")
-+
-+    assert runner._profile_adapters["alice"] == {}
-+    assert old in disconnected
 diff --git a/tests/gateway/test_stream_consumer_reasoning.py b/tests/gateway/test_stream_consumer_reasoning.py
 new file mode 100644
 index 0000000000..1d1e3d1974
@@ -42702,192 +42020,6 @@ index 0000000000..1d1e3d1974
 +        (call.kwargs.get("content") or "") for call in adapter.edit_message.call_args_list
 +    ]
 +    assert any("最终回答内容" in t and "💭" not in t and "round-1" not in t for t in finals), finals
-diff --git a/tests/gateway/test_weixin_qr_async.py b/tests/gateway/test_weixin_qr_async.py
-new file mode 100644
-index 0000000000..91e04fce5a
---- /dev/null
-+++ b/tests/gateway/test_weixin_qr_async.py
-@@ -0,0 +1,180 @@
-+"""Non-blocking iLink QR primitives for Weixin/WeChat onboarding."""
-+from __future__ import annotations
-+
-+from unittest.mock import AsyncMock, patch
-+
-+import pytest
-+
-+from gateway.platforms.weixin import qr_poll_once_async, qr_start_async
-+
-+
-+@pytest.mark.asyncio
-+async def test_qr_start_returns_qrcode_and_url():
-+    """SPA needs both the hex qrcode (for subsequent polls) and the
-+    qrcode_url (the scannable liteapp URL to render as a QR image)."""
-+    mock_resp = {
-+        "qrcode": "abc123def456",
-+        "qrcode_img_content": "https://wxapi.weixin.qq.com/ilink/qr/abc123def456",
-+    }
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = mock_resp
-+        result = await qr_start_async()
-+    assert result["qrcode"] == "abc123def456"
-+    assert result["qrcode_url"].startswith("https://wxapi.weixin.qq.com")
-+    assert "base_url" in result
-+    assert "expire_in" in result
-+
-+
-+@pytest.mark.asyncio
-+async def test_qr_start_raises_when_qrcode_missing():
-+    """If iLink returns the wrong shape, error early so the SPA shows
-+    a clear failure rather than silently producing a non-scannable
-+    QR."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"qrcode_img_content": "https://x.y"}
-+        with pytest.raises(RuntimeError, match="qrcode"):
-+            await qr_start_async()
-+
-+
-+@pytest.mark.asyncio
-+async def test_qr_start_wraps_transport_errors():
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.side_effect = ConnectionError("network down")
-+        with pytest.raises(RuntimeError, match="iLink QR fetch failed"):
-+            await qr_start_async()
-+
-+
-+# ---------------------------------------------------------------------------
-+# qr_poll_once_async
-+# ---------------------------------------------------------------------------
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_wait_returns_pending():
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "wait"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "pending"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_scaned_returns_scanned():
-+    """'scaned' = user scanned but hasn't tapped confirm yet — SPA
-+    shows '请在微信里确认...' state."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "scaned"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "scanned"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_redirect_returns_new_base_url():
-+    """iLink load-balances by handing the client a new host mid-scan;
-+    subsequent polls must hit the new host."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {
-+            "status": "scaned_but_redirect",
-+            "redirect_host": "ilinkai-shenzhen.weixin.qq.com",
-+        }
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "redirect"
-+    assert result["base_url"] == "https://ilinkai-shenzhen.weixin.qq.com"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_redirect_without_host_returns_pending():
-+    """Malformed redirect (no redirect_host) is a transient anomaly —
-+    behave like 'pending' rather than crashing."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "scaned_but_redirect"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "pending"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_expired_returns_expired():
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "expired"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "expired"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_confirmed_returns_creds():
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {
-+            "status": "confirmed",
-+            "ilink_bot_id": "abc123@im.bot",
-+            "bot_token": "secret-bot-token",
-+            "baseurl": "https://ilinkai-bj.weixin.qq.com",
-+            "ilink_user_id": "u_zhang_san",
-+        }
-+        result = await qr_poll_once_async("abc", hermes_home=None)
-+    assert result["status"] == "completed"
-+    assert result["creds"]["account_id"] == "abc123@im.bot"
-+    assert result["creds"]["token"] == "secret-bot-token"
-+    assert result["creds"]["base_url"] == "https://ilinkai-bj.weixin.qq.com"
-+    assert result["creds"]["user_id"] == "u_zhang_san"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_confirmed_incomplete_payload_returns_error():
-+    """If iLink reports confirmed but the credential fields are
-+    missing, surface as error — don't proceed with empty creds."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "confirmed", "ilink_bot_id": "abc"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "error"
-+    assert "incomplete" in result["message"]
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_handles_transport_failure():
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.side_effect = ConnectionError("net down")
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "error"
-+    assert "transport" in result["message"]
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_unknown_status_returns_error():
-+    """Future iLink statuses we don't recognize surface as an error
-+    so the SPA doesn't silently loop forever on an unknown state."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get:
-+        mock_get.return_value = {"status": "deprecated_status_x"}
-+        result = await qr_poll_once_async("abc")
-+    assert result["status"] == "error"
-+
-+
-+@pytest.mark.asyncio
-+async def test_poll_confirmed_persists_to_hermes_home_when_provided(tmp_path):
-+    """If caller passes hermes_home, persist creds via
-+    save_weixin_account so the next process boot finds them."""
-+    with patch("gateway.platforms.weixin._api_get",
-+               new_callable=AsyncMock) as mock_get, \
-+         patch("gateway.platforms.weixin.save_weixin_account") as mock_save:
-+        mock_get.return_value = {
-+            "status": "confirmed",
-+            "ilink_bot_id": "abc@im.bot",
-+            "bot_token": "t",
-+            "baseurl": "https://x.y",
-+            "ilink_user_id": "u",
-+        }
-+        await qr_poll_once_async("abc", hermes_home=str(tmp_path))
-+    mock_save.assert_called_once()
-+    kwargs = mock_save.call_args.kwargs
-+    assert kwargs["account_id"] == "abc@im.bot"
-+    assert kwargs["token"] == "t"
 diff --git a/tests/skills/conftest.py b/tests/skills/conftest.py
 new file mode 100644
 index 0000000000..36ae3083ef
@@ -42990,162 +42122,6 @@ index 0000000000..36ae3083ef
 +                "blueprints; their bundled-skill completeness check does not "
 +                "apply. Blueprint rendering and scheduling tests still run."
 +            )))
-diff --git a/tests/test_hermes_state_cloud_tap.py b/tests/test_hermes_state_cloud_tap.py
-new file mode 100644
-index 0000000000..ef9e8ec4d9
---- /dev/null
-+++ b/tests/test_hermes_state_cloud_tap.py
-@@ -0,0 +1,150 @@
-+"""Charter §一定律 1 + 原语 ① — agent message → cloud Interaction Log tap.
-+
-+When ``HERMES_CLOUD_AGENT_EVENT_URL`` + ``HERMES_CLOUD_INTERNAL_KEY``
-+are set (hermes-cloud's ProfileManager sets them when launching this
-+subprocess), every successful ``SessionDB.append_message()`` POSTs the
-+message to cloud's ``/internal/agent/event`` so it lands in the
-+canonical ``interactions`` table. State.db is dual-written so hermes'
-+own agent loop (compaction / context replay) keeps reading sqlite
-+unchanged; cloud-side endpoints read PG exclusively.
-+
-+These tests pin:
-+
-+* No env vars → no POST (CLI / test environments stay quiet).
-+* Env vars set → POST fires with the right shape and auth header.
-+* Cloud unreachable → exception swallowed, sqlite still writes.
-+* Profile ID derives from path when env var absent (legacy fallback).
-+"""
-+from __future__ import annotations
-+
-+import json
-+import os
-+import tempfile
-+import urllib.request
-+from pathlib import Path
-+from unittest.mock import MagicMock, patch
-+
-+import pytest
-+
-+from hermes_state import SessionDB
-+
-+
-+@pytest.fixture
-+def db():
-+    tmpdir = Path(tempfile.mkdtemp())
-+    inst = SessionDB(db_path=tmpdir / "state.db")
-+    inst.create_session("sess-test", source="test", user_id="42")
-+    yield inst
-+    inst.close()
-+
-+
-+@pytest.fixture
-+def clean_env(monkeypatch):
-+    """Strip cloud env vars so each test starts from a known state."""
-+    for k in ("HERMES_CLOUD_AGENT_EVENT_URL",
-+              "HERMES_CLOUD_INTERNAL_KEY",
-+              "HERMES_CLOUD_PROFILE_ID",
-+              "HERMES_AGENT_NAME"):
-+        monkeypatch.delenv(k, raising=False)
-+
-+
-+def _fake_urlopen_capturing():
-+    posted: list = []
-+    def _fake(req, timeout=None):
-+        posted.append({"url": req.full_url, "data": req.data,
-+                       "headers": dict(req.headers)})
-+        m = MagicMock()
-+        m.__enter__ = MagicMock(return_value=MagicMock(status=200))
-+        m.__exit__ = MagicMock(return_value=False)
-+        return m
-+    return _fake, posted
-+
-+
-+def test_no_post_without_env_vars(db, clean_env):
-+    """CLI / test path: env vars not set → no cloud call."""
-+    fake, posted = _fake_urlopen_capturing()
-+    with patch.object(urllib.request, "urlopen", fake):
-+        db.append_message(session_id="sess-test", role="assistant", content="hi")
-+    assert posted == []
-+
-+
-+def test_post_fires_with_env_vars(db, monkeypatch, clean_env):
-+    monkeypatch.setenv("HERMES_CLOUD_AGENT_EVENT_URL",
-+                       "http://cloud.local/internal/agent/event")
-+    monkeypatch.setenv("HERMES_CLOUD_INTERNAL_KEY", "secret-key")
-+    monkeypatch.setenv("HERMES_CLOUD_PROFILE_ID", "42")
-+
-+    fake, posted = _fake_urlopen_capturing()
-+    with patch.object(urllib.request, "urlopen", fake):
-+        db.append_message(
-+            session_id="sess-test", role="user", content="my question",
-+            token_count=15,
-+        )
-+
-+    assert len(posted) == 1
-+    assert posted[0]["url"] == "http://cloud.local/internal/agent/event"
-+    assert posted[0]["headers"]["X-internal-key"] == "secret-key"
-+    payload = json.loads(posted[0]["data"])
-+    assert payload["profile_id"] == "42"
-+    assert payload["session_id"] == "sess-test"
-+    assert payload["role"] == "user"
-+    assert payload["text"] == "my question"
-+    assert payload["agent_name"] == "hermes"  # default when HERMES_AGENT_NAME unset
-+    assert payload["tokens"] == {"input": 15}
-+
-+
-+def test_agent_name_env_var_overrides_default(db, monkeypatch, clean_env):
-+    monkeypatch.setenv("HERMES_CLOUD_AGENT_EVENT_URL", "http://x/y")
-+    monkeypatch.setenv("HERMES_CLOUD_INTERNAL_KEY", "k")
-+    monkeypatch.setenv("HERMES_CLOUD_PROFILE_ID", "42")
-+    monkeypatch.setenv("HERMES_AGENT_NAME", "research")
-+
-+    fake, posted = _fake_urlopen_capturing()
-+    with patch.object(urllib.request, "urlopen", fake):
-+        db.append_message(session_id="sess-test", role="assistant", content="x")
-+
-+    payload = json.loads(posted[0]["data"])
-+    assert payload["agent_name"] == "research"
-+
-+
-+def test_cloud_unreachable_does_not_break_sqlite(db, monkeypatch, clean_env):
-+    """A cloud blip must not lose the message: sqlite still writes."""
-+    monkeypatch.setenv("HERMES_CLOUD_AGENT_EVENT_URL", "http://cloud.local/x")
-+    monkeypatch.setenv("HERMES_CLOUD_INTERNAL_KEY", "k")
-+    monkeypatch.setenv("HERMES_CLOUD_PROFILE_ID", "42")
-+
-+    def _boom(*a, **kw):
-+        raise ConnectionError("cloud down")
-+
-+    with patch.object(urllib.request, "urlopen", _boom):
-+        msg_id = db.append_message(
-+            session_id="sess-test", role="tool", content="result",
-+            tool_call_id="c1", tool_name="crm_write",
-+        )
-+    assert msg_id  # sqlite write succeeded; lastrowid returned
-+
-+    msgs = db.get_messages("sess-test")
-+    assert any(m["role"] == "tool" and m["content"] == "result" for m in msgs)
-+
-+
-+def test_profile_id_falls_back_to_path(monkeypatch, clean_env, tmp_path):
-+    """When HERMES_CLOUD_PROFILE_ID is unset (legacy / non-managed boot),
-+    derive profile_id from the db path so the cloud endpoint's
-+    profile_id-required validator doesn't 400 us."""
-+    profile_dir = tmp_path / "profiles" / "user-99"
-+    profile_dir.mkdir(parents=True)
-+    db = SessionDB(db_path=profile_dir / "state.db")
-+    db.create_session("s1", source="test", user_id="99")
-+    try:
-+        monkeypatch.setenv("HERMES_CLOUD_AGENT_EVENT_URL", "http://x/y")
-+        monkeypatch.setenv("HERMES_CLOUD_INTERNAL_KEY", "k")
-+        # NB: HERMES_CLOUD_PROFILE_ID intentionally NOT set.
-+
-+        fake, posted = _fake_urlopen_capturing()
-+        with patch.object(urllib.request, "urlopen", fake):
-+            db.append_message(session_id="s1", role="assistant", content="x")
-+
-+        payload = json.loads(posted[0]["data"])
-+        assert payload["profile_id"] == "user-99"
-+    finally:
-+        db.close()
 diff --git a/tests/tools/test_surface_acl.py b/tests/tools/test_surface_acl.py
 new file mode 100644
 index 0000000000..3643efc226

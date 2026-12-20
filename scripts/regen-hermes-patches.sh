@@ -59,7 +59,10 @@ test_files=(tests/agent/test_prompt_builder.py tests/agent/test_skills_index_for
   tests/cron/test_scheduler.py tests/gateway/test_api_server_reasoning_stream.py tests/gateway/test_api_server_toolset.py
   tests/gateway/test_clarify_card_retire_on_timeout.py tests/gateway/test_clarify_send_timeout_ambiguity.py
   tests/gateway/test_email.py tests/hermes_cli/test_destructive_slash_confirm_gate.py tests/tools/test_cronjob_tools.py
-  tests/tools/test_web_providers.py tests/tools/test_web_tools_config.py)
+  tests/tools/test_web_providers.py tests/tools/test_web_tools_config.py
+  tests/agent/test_oneshot_footprint.py tests/gateway/test_adapter_authz_secret_scope.py
+  tests/gateway/test_api_terminal_http.py tests/gateway/test_chat_completions_final_fallback.py
+  tests/tools/test_web_keyless_fallback.py tests/tools/test_web_tools_tavily.py)
 
 # Stage everything so new (untracked) files are visible to ``git diff --cached``.
 git add -A

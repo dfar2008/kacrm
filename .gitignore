@@ -74,6 +74,8 @@ data/audit_archive/
 !/docs/2026-10-12-hermes-v0.21.6-upgrade.md
 !/docs/2026-10-12-hermes-v0.21.6-upgrade.en.md
 !/docs/2026-12-15-hermes-v1.0.4-upgrade-plan.md
+!/docs/2026-12-20-hermes-v1.0.4-upgrade.md
+!/docs/2026-12-20-hermes-v1.0.4-upgrade.en.md
 /ppt-build/
 /data/
 /outputs/

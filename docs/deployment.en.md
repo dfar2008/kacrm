@@ -4,7 +4,7 @@
 
 Source updated: 2026-10-15. English edition: 2026-10-15. Adapted from the hermes-cloud deployment instructions for the current KaCRM codebase.
 
-Hermes Agent is pinned to **v0.21.6**, commit `818c13be1dc4fd28987e1e881a9408224afd4535`. The database migration head is **0118**. Deploy the pinned version with its seven patches rather than tracking upstream main. See the [v0.21.6 Upgrade Notes](2026-10-12-hermes-v0.21.6-upgrade.en.md) for historical changes and verification. Those test results belong to the source project's upgrade run and do not establish that every new deployment passes.
+Hermes Agent is pinned to **v1.0.4**, commit `3158e0779add50282a6fa69e16e4eb2a26a9a623`. The database migration head is **0118**. Deploy the pinned version with its seven patches and the Feishu, Weixin, DingTalk and WeCom channel plugins pinned in `hermes-plugins/` (KaCRM's changes live in `hermes-plugin-patches/`), rather than tracking upstream main. See the [v1.0.4 Upgrade Notes](2026-12-20-hermes-v1.0.4-upgrade.en.md) for changes and verification, and the [v0.21.6 Upgrade Notes](2026-10-12-hermes-v0.21.6-upgrade.en.md) for history. Those test results belong to the upgrade run and do not establish that every new deployment passes.
 
 This guide covers source deployment. A public **all-in-one image** and a single-service Compose example with embedded PostgreSQL/Redis are also available; see the [container instructions](../deploy/container/README.md). Model API keys are not included. Container health and CRM checks do not validate live model calls or Feishu delivery.
 
@@ -33,7 +33,7 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 uv pip install --python .venv/bin/python --no-deps -e ./hermes
 ```
 
-The version checks should return `v0.21.6` and the pinned SHA above. The parent project and Hermes share this external virtual environment. Do not run `uv sync` in it: synchronization can remove additionally installed dependencies.
+The version checks should return `v1.0.4` and the pinned SHA above. The parent project and Hermes share this external virtual environment. Do not run `uv sync` in it: synchronization can remove additionally installed dependencies.
 
 Many upstream dependency declarations are conditional on Python 3.14; editable installation on Python 3.11 does not install all of them. Install the basic agent runtime dependencies explicitly:
 
@@ -43,13 +43,17 @@ uv pip install --python .venv/bin/python \
   'httpx[socks]==0.28.1' ruamel.yaml==0.18.16 jinja2==3.1.6 \
   prompt_toolkit==3.0.52 psutil==7.2.2 Markdown==3.10.2 \
   'PyJWT[crypto]==2.13.0' 'aiohttp>=3.13.3,<4' \
-  truststore==0.10.4 snowballstemmer==3.1.1 tomli-w==1.2.0 nemo-relay==0.9.3
+  truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
+  defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 \
+  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16'
 
 cd frontend
 npm ci
 npm run build
 cd ..
 ```
+
+The `defusedxml`, `qrcode`, `lark-oapi`, `dingtalk-*` and `websockets` pins come from the channel plugins (`hermes-plugins/<name>/pyproject.toml`). The plugins need no separate install: when the cloud starts a profile it copies them into that profile's `plugins/` directory and applies the patches.
 
 This is the basic environment. Enabled models, channels, browser tools, and document tools may require additional dependencies. Install the relevant extras from `hermes/pyproject.toml` and verify the features you use.
 
@@ -182,15 +186,17 @@ bash scripts/deploy-to-server.sh
 bash scripts/deploy-to-server.sh --apply
 ```
 
-The script enforces the v0.21.6 SHA, sends a pre-patched Hermes checkout and installation marker, rebuilds the frontend, then backs up, stops services, synchronizes files, installs additional dependencies, migrates, seeds, restarts, and verifies health and authenticated CRM APIs.
+The script enforces the v1.0.4 SHA, sends a pre-patched Hermes checkout, the channel plugins with their patches, and the installation marker, rebuilds the frontend, then backs up, stops services, synchronizes files, installs additional dependencies, migrates, seeds, restarts, and verifies health and authenticated CRM APIs.
 
-`203.0.113.10` is a placeholder. The script still assumes service name `kacrm-cloud`, database `hermes_crm`, remote user `ubuntu`, and particular profile paths. Adapt the script for your database and account; changing SSH_HOST alone is insufficient. It adds only four upgrade dependencies and is not a complete fresh-machine installer. Use `SKIP_MIGRATE=1` only when you have verified there are no new migrations.
+On the first upgrade from v0.21.6 to v1.0.4, agent sessions go to each profile's PostgreSQL schema (`persistence.provider: postgres`) once the profile restarts. After the profiles have restarted, run `scripts/migrate_agent_sessions_to_profile_stores.py` on the server, first with `--dry-run`, to copy the sessions from the legacy `agent_sessions` / `agent_messages` tables (read-only on the old tables, safe to re-run). The script prints this command on success.
+
+`203.0.113.10` is a placeholder. The script still assumes service name `kacrm-cloud`, database `hermes_crm`, remote user `ubuntu`, and particular profile paths. Adapt the script for your database and account; changing SSH_HOST alone is insufficient. It adds only the dependencies the upgrade needs and is not a complete fresh-machine installer. Use `SKIP_MIGRATE=1` only when you have verified there are no new migrations.
 
 ## 7. Backups, Rollback, and Upgrade Gates
 
 Before migration, save a full PostgreSQL dump through a direct connection, deployed code and patches with their SHA, frontend build, installation marker, `.env`, and profile directories. These backups include account, model, and channel credentials; store them in a controlled location.
 
-Treat code rollback and database recovery separately. Automatic script rollback does not restore the database. If the new schema is incompatible with old code, stop the service, verify restoring the backup in a separate database, and switch only after validation. Some migrations drop tables or modify data; `alembic downgrade` is not a general recovery procedure. Re-verify actual business behavior after recovery.
+Treat code rollback and database recovery separately. Rolling back from v1.0.4 to v0.21.6 leaves sessions created after the upgrade in the profile schemas, where the old code cannot read them; the legacy tables stay read-only, so older sessions are unaffected. Automatic script rollback does not restore the database. If the new schema is incompatible with old code, stop the service, verify restoring the backup in a separate database, and switch only after validation. Some migrations drop tables or modify data; `alembic downgrade` is not a general recovery procedure. Re-verify actual business behavior after recovery.
 
 Before a Hermes upgrade, validate the candidate stable tag and replay all seven patches in order in an isolated checkout. Run `scripts/upgrade-acceptance.sh`, cloud regression tests, independent real-PostgreSQL tests, and affected upstream tests. Follow `hermes/tests/AGENTS.md` and use `scripts/run_tests.sh` for per-file upstream test isolation. When changing the pin, update patches, migrations, deployment version checks, and installation markers together. Do not use `git submodule update --remote` as the upgrade procedure.
 

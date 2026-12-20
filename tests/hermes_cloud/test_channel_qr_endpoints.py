@@ -76,6 +76,7 @@ def client(tmp_path: Path):
         _FakeProfile(id="p-a", user_id="user-a"),
     ])
     pm = MagicMock()
+    pm._hermes_home = _PLUGIN_HOME  # the QR endpoints install the channel plugin into the cloud home
     pm.restart_profile = AsyncMock(return_value=9100)
     app.state.profile_manager = pm
     return TestClient(app)

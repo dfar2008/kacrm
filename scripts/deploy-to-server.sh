@@ -8,6 +8,9 @@
 #
 # hermes/ ALWAYS ships pre-patched plaintext .py; the server runs the
 # patcher OFF (HERMES_CLOUD_SKIP_PATCHES=1) so it never resets our tree.
+# Since Hermes v1.0 the Feishu/Weixin/DingTalk/WeCom channels are plugins:
+# hermes-plugins/ + hermes-plugin-patches/ ship too, and the cloud installs
+# them into each profile home at spawn (hermes_cloud/app/hermes_plugin_sync.py).
 #
 # Pipeline (on --apply):
 #   backup (code + pg_dump) -> stop -> rsync -> migrate -> SEED -> restart ->
@@ -35,22 +38,32 @@ OUT="$repo_root/dist/deploy"
 APPLY=0; [[ "${1:-}" == "--apply" ]] && APPLY=1
 say(){ echo "[deploy] $*"; }
 
-# ── 1. Verify + stage hermes/ (pre-patched v0.21.6, from live tree) ───
+# ── 1. Verify + stage hermes/ (pre-patched v1.0.4, from live tree) ────
+HERMES_VERSION="1.0.4"
+HERMES_SHA="3158e0779add50282a6fa69e16e4eb2a26a9a623"
 src_hermes="$repo_root/hermes"
-[[ "$(git -C "$src_hermes" rev-parse HEAD)" == 818c13be1* ]] \
-    || { echo "FATAL: hermes/ not at v0.21.6 (818c13be)" >&2; exit 1; }
+[[ "$(git -C "$src_hermes" rev-parse HEAD)" == "$HERMES_SHA" ]] \
+    || { echo "FATAL: hermes/ not at v$HERMES_VERSION (${HERMES_SHA:0:8})" >&2; exit 1; }
+[[ "$(git -C "$repo_root" ls-tree HEAD hermes | awk '{print $3}')" == "$HERMES_SHA" ]] \
+    || { echo "FATAL: committed hermes gitlink is not v$HERMES_VERSION" >&2; exit 1; }
 grep -q "surface ACL hard-check" "$src_hermes/agent/tool_executor.py" \
     || { echo "FATAL: hermes/ not patched (patch 30 hook missing)" >&2; exit 1; }
+grep -q '"postgres"' "$src_hermes/persistence_assembly.py" \
+    || { echo "FATAL: hermes/ not patched (patch 40 postgres provider missing)" >&2; exit 1; }
+for plugin in feishu weixin dingtalk wecom; do
+    [[ -f "$repo_root/hermes-plugins/$plugin/plugin.yaml" ]] \
+        || { echo "FATAL: hermes-plugins/$plugin missing" >&2; exit 1; }
+done
 [[ "$(find "$src_hermes" -name '*.rej' | wc -l | tr -d ' ')" == "0" ]] \
     || { echo "FATAL: stray .rej in hermes/" >&2; exit 1; }
 
-# v0.21.6 resolves packaged version/update ownership from an install stamp.
+# Hermes resolves packaged version/update ownership from an install stamp.
 # Production has no .git and is updated by this deployment pipeline.
 mkdir -p "$OUT"
 "$repo_root/.venv/bin/python" "$src_hermes/scripts/write_install_stamp.py" \
     --output "$OUT/install-stamp.json" \
     --commit "$(git -C "$src_hermes" rev-parse HEAD)" \
-    --base-version 0.21.6 --distance 0 --dirty \
+    --base-version "$HERMES_VERSION" --distance 0 --dirty \
     --source ci --update-mechanism external
 
 # ── 2. Stage hermes_cloud (source .py or .pyc) ────────────────────────
@@ -77,9 +90,10 @@ cat <<EOF
 
 [deploy] ───────────── PLAN (MODE=$MODE) ─────────────
   target : $SSH_HOST:$REMOTE
-  hermes/      <- pre-patched v0.21.6 plaintext (--delete, excl .git)
-  install stamp<- v0.21.6 provenance; deployment owns updates
-  runtime deps : targeted truststore / snowballstemmer / tomli-w / nemo-relay install
+  hermes/      <- pre-patched v$HERMES_VERSION plaintext (--delete, excl .git)
+  hermes-plugins/, hermes-plugin-patches/ <- pinned channel plugins (--delete)
+  install stamp<- v$HERMES_VERSION provenance; deployment owns updates
+  runtime deps : targeted v$HERMES_VERSION + channel-plugin pins (RUNTIME_DEPS)
   hermes_cloud/<- $([[ "$MODE" == pyc ]] && echo ".pyc artifact" || echo "source .py") (--delete)
   frontend/dist/<- built SPA (--delete; rebuilds index hash, hard-reload invalidates)
   alembic/, scripts/ <- synced (no --delete)
@@ -130,6 +144,9 @@ trap 'deploy_status=$?; trap - ERR; rollback; exit "$deploy_status"' ERR
 say "rsync hermes/ (pre-patched)"
 rsync -az --delete --exclude='.git' --exclude='/.hermes/' --exclude='/.venv/' --exclude='/node_modules/' --exclude='/test_durations.json' --exclude='__pycache__' --exclude='*.pyc' -e "$RSH" "$src_hermes/" "$SSH_HOST:$REMOTE/hermes/"
 rsync -az -e "$RSH" "$OUT/install-stamp.json" "$SSH_HOST:$REMOTE/hermes/install-stamp.json"
+say "rsync hermes-plugins/ + hermes-plugin-patches/ (channel plugins)"
+rsync -az --delete --exclude='__pycache__' --exclude='/*/tests/' -e "$RSH" "$repo_root/hermes-plugins/" "$SSH_HOST:$REMOTE/hermes-plugins/"
+rsync -az --delete -e "$RSH" "$repo_root/hermes-plugin-patches/" "$SSH_HOST:$REMOTE/hermes-plugin-patches/"
 say "rsync hermes_cloud/ ($MODE)"
 rsync -az --delete --exclude='__pycache__' -e "$RSH" "$hc_src" "$SSH_HOST:$REMOTE/hermes_cloud/"
 say "rsync frontend/dist/ (built SPA)"
@@ -140,15 +157,20 @@ rsync -az --exclude='__pycache__' -e "$RSH" "$repo_root/alembic/" "$SSH_HOST:$RE
 rsync -az --exclude='__pycache__' -e "$RSH" "$repo_root/scripts/" "$SSH_HOST:$REMOTE/scripts/"
 
 # Cloud keeps its own mixed venv: never run uv sync here (it removes
-# editable-installed Hermes dependencies). Install only new runtime imports.
-say "ensure v0.21.6 runtime dependencies"
+# editable-installed Hermes dependencies). Install only new runtime imports:
+# Hermes gates its own pins on Python 3.14, and the channel plugins' pins come
+# from hermes-plugins/<name>/pyproject.toml.
+RUNTIME_DEPS="truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
+defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 \
+'websockets>=15.0.1,<16'"
+say "ensure v$HERMES_VERSION runtime dependencies"
 $SSH "$SSH_HOST" "cd '$REMOTE' && \
     if command -v uv >/dev/null 2>&1; then \
-        uv pip install --python .venv/bin/python truststore==0.10.4 snowballstemmer==3.1.1 tomli-w==1.2.0 nemo-relay==0.9.3; \
+        uv pip install --python .venv/bin/python $RUNTIME_DEPS; \
     elif [ -x /home/ubuntu/.local/bin/uv ]; then \
-        /home/ubuntu/.local/bin/uv pip install --python .venv/bin/python truststore==0.10.4 snowballstemmer==3.1.1 tomli-w==1.2.0 nemo-relay==0.9.3; \
+        /home/ubuntu/.local/bin/uv pip install --python .venv/bin/python $RUNTIME_DEPS; \
     else \
-        .venv/bin/python -m pip install truststore==0.10.4 snowballstemmer==3.1.1 tomli-w==1.2.0 nemo-relay==0.9.3; \
+        .venv/bin/python -m pip install $RUNTIME_DEPS; \
     fi" || { say "runtime dependency install failed"; rollback; exit 1; }
 
 # ── 4c. Sync bundled skills → per-profile copies (defeat curator shadow) ──
@@ -256,6 +278,10 @@ pycount="$($SSH "$SSH_HOST" "find $REMOTE/hermes_cloud -name '*.py' | wc -l | tr
 if [[ "$verify" == *"health=200"* && "$verify" == *"crm_records=200"* && "$verify" == *"crm_modules=200"* ]]; then
     say "✅ DEPLOY OK (MODE=$MODE) — CRM verified: $verify"
     say "   server hermes_cloud .py count: $pycount  (source mode expects >0; pyc mode expects 0)"
+    say "   first deploy of v1.0.4: copy legacy agent sessions into the profile stores once profiles"
+    say "   have restarted on persistence.provider=postgres (read-only on the old tables, idempotent):"
+    say "     ssh $SSH_HOST \"cd $REMOTE && set -a && . ./.env && set +a && \\"
+    say "       .venv/bin/python scripts/migrate_agent_sessions_to_profile_stores.py --dry-run\"   # then without --dry-run"
 else
     say "❌ VERIFY FAILED: $verify"
     rollback

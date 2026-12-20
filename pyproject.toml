@@ -52,12 +52,13 @@ dependencies = [
     # but doesn't bundle it via pip-install; we pin here so the
     # cloud venv has it.
     "croniter>=2.0",
-    # Hermes v0.21.6 gates its own dependency declarations on Python 3.14.
+    # Hermes (v1.0.4) gates its own dependency declarations on Python 3.14.
     # Our cloud venv owns these runtime imports on Python 3.11 as well.
-    "truststore==0.10.4",
+    "truststore==0.10.5",
     "snowballstemmer==3.1.1",
     "tomli-w==1.2.0",
-    "nemo-relay==0.9.3",
+    "nemo-relay>=0.11,<0.12",
+    "defusedxml==0.7.1",
     # Document text-extraction for AI-assistant attachment uploads
     # (hermes_cloud.app.llm.attachments).
     "pypdf>=4.0",

@@ -1138,9 +1138,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         override headers needed, keeping the hermes gateway unmodified.
 
         Charter v2 §定律 4 — propagate the cloud user_id via
-        X-Hermes-Cloud-User-Id so hermes can stamp agent_sessions
-        correctly (patch 38 binds the header to SESSION_USER_ID
-        ContextVar; agent_session_pg.create_session reads it).
+        X-Hermes-Cloud-User-Id; the gateway binds it to the SESSION_USER_ID
+        ContextVar for the turn's CRM identity. Session ownership itself
+        follows the profile: each profile's state lives in its own postgres
+        schema (hermes_cloud/app/agent_store.py).
         """
         headers: dict[str, str] = {
             "Authorization": f"Bearer {cfg.internal_key}",
@@ -1221,11 +1222,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         resp_conv_id = resp.headers.get("X-Conversation-Id", "")
         if resp_conv_id:
             out_headers["X-Conversation-Id"] = resp_conv_id
-            # Charter v2 §定律 4 — session registration happens inside
-            # the hermes subprocess via agent_session_pg.create_session,
-            # which reads X-Hermes-Cloud-User-Id (patch 38) to set
-            # user_id correctly. No parallel cloud-side session_store
-            # write needed.
+            # Charter v2 §定律 4 — the session is registered inside the
+            # hermes gateway, in the profile's postgres schema; no parallel
+            # cloud-side session_store write needed.
         return Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -1351,8 +1350,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         final_conv_id = upstream.headers.get("X-Hermes-Session-Id", "") or upstream.headers.get("X-Conversation-Id", "") or conv_id or f"conv_{uuid.uuid4().hex[:16]}"
 
         # Session tracking (non-blocking)
-        # Charter v2 §定律 4 — agent_session_pg.create_session writes
-        # the row inside hermes; no cloud-side parallel registry.
+        # Charter v2 §定律 4 — the gateway writes the session to the
+        # profile's postgres schema; no cloud-side parallel registry.
 
         # Accumulate SSE chunks only for chat-completions; other streaming
         # paths are not a training-signal shape.

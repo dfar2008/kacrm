@@ -4,7 +4,7 @@
 
 更新：2026-10-15。由 hermes-cloud 的部署说明整理而来，仅描述当前 KaCRM 代码的部署路径。
 
-当前 Hermes Agent 为 **v0.21.6**，固定提交 `818c13be1dc4fd28987e1e881a9408224afd4535`；数据库迁移 head 为 **0118**。部署使用仓库固定版本与配套 7 份补丁，不自动追踪上游 main。变更与历史验收见 [v0.21.6 升级记录](2026-10-12-hermes-v0.21.6-upgrade.md)。该记录中的通过数属于来源项目当时的验证，不代表每次新部署自动通过。
+当前 Hermes Agent 为 **v1.0.4**，固定提交 `3158e0779add50282a6fa69e16e4eb2a26a9a623`；数据库迁移 head 为 **0118**。部署使用仓库固定版本与配套 7 份补丁，以及 `hermes-plugins/` 中固定提交的飞书、个人微信、钉钉、企业微信渠道插件（KaCRM 改动在 `hermes-plugin-patches/`），不自动追踪上游 main。变更与验收见 [v1.0.4 升级记录](2026-12-20-hermes-v1.0.4-upgrade.md)；历史版本见 [v0.21.6 升级记录](2026-10-12-hermes-v0.21.6-upgrade.md)。记录中的通过数属于当时的验证，不代表每次新部署自动通过。
 
 本文介绍源码部署。另提供公开的 **单容器镜像**（内置 PostgreSQL/Redis）与单服务 Compose 示例，参见[容器部署说明](../deploy/container/README.md)。镜像不包含模型 API key，需在运行后自行配置。该镜像的健康检查与 CRM 验证不等同于真实模型和飞书收发验收。
 
@@ -33,7 +33,7 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 uv pip install --python .venv/bin/python --no-deps -e ./hermes
 ```
 
-版本检查应输出 `v0.21.6` 与上述 SHA。父仓库和 Hermes 共用外部虚拟环境；不要在此环境运行会清除额外安装依赖的 `uv sync`。
+版本检查应输出 `v1.0.4` 与上述 SHA。父仓库和 Hermes 共用外部虚拟环境；不要在此环境运行会清除额外安装依赖的 `uv sync`。
 
 上游多数依赖声明受 Python 3.14 条件限制，Python 3.11 的 editable install 不会自动补齐。显式安装基础 Agent 运行依赖：
 
@@ -43,13 +43,17 @@ uv pip install --python .venv/bin/python \
   'httpx[socks]==0.28.1' ruamel.yaml==0.18.16 jinja2==3.1.6 \
   prompt_toolkit==3.0.52 psutil==7.2.2 Markdown==3.10.2 \
   'PyJWT[crypto]==2.13.0' 'aiohttp>=3.13.3,<4' \
-  truststore==0.10.4 snowballstemmer==3.1.1 tomli-w==1.2.0 nemo-relay==0.9.3
+  truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 'nemo-relay>=0.11,<0.12' \
+  defusedxml==0.7.1 qrcode==7.4.2 lark-oapi==1.7.5 \
+  dingtalk-stream==0.24.3 alibabacloud-dingtalk==2.2.65 'websockets>=15.0.1,<16'
 
 cd frontend
 npm ci
 npm run build
 cd ..
 ```
+
+`defusedxml`、`qrcode`、`lark-oapi`、`dingtalk-*` 和 `websockets` 的固定版本来自渠道插件（见 `hermes-plugins/<name>/pyproject.toml`）。渠道插件不需要单独安装：云端启动 profile 时把插件复制进该 profile 的 `plugins/` 目录并应用补丁。
 
 这是基础环境；启用的模型、渠道、浏览器和文档工具可能需要相应可选依赖，对照 `hermes/pyproject.toml` 的 extras 安装并验证实际功能。
 
@@ -182,15 +186,17 @@ bash scripts/deploy-to-server.sh
 bash scripts/deploy-to-server.sh --apply
 ```
 
-脚本对 v0.21.6 SHA 硬校验，发送预先打补丁的 Hermes 和安装标记、重建前端，再备份、停止服务、同步、补装依赖、迁移、seed、重启，验证健康与认证 CRM 接口。
+脚本对 v1.0.4 SHA 硬校验，发送预先打补丁的 Hermes、渠道插件及其补丁和安装标记、重建前端，再备份、停止服务、同步、补装依赖、迁移、seed、重启，验证健康与认证 CRM 接口。
 
-`203.0.113.10` 是占位地址。服务名 `kacrm-cloud`、数据库 `hermes_crm`、远端用户 `ubuntu` 和 profile 路径仍有固定约定；采用自己的数据库/账号时先修改脚本，不能只改 SSH_HOST。脚本仅补装四个升级依赖，不能当作新机器完整安装器。`SKIP_MIGRATE=1` 只适用于确认没有新迁移的代码更新。
+从 v0.21.6 首次升级到 v1.0.4 时，profile 重启后 Agent 会话写入各 profile 的 PostgreSQL schema（`persistence.provider: postgres`）。确认 profile 已重启后，在服务器上先 `--dry-run` 再正式执行 `scripts/migrate_agent_sessions_to_profile_stores.py`，把旧表 `agent_sessions` / `agent_messages` 的会话复制进来（只读旧表，可重复执行）；脚本成功时也会打印这条命令。
+
+`203.0.113.10` 是占位地址。服务名 `kacrm-cloud`、数据库 `hermes_crm`、远端用户 `ubuntu` 和 profile 路径仍有固定约定；采用自己的数据库/账号时先修改脚本，不能只改 SSH_HOST。脚本仅补装升级所需的依赖，不能当作新机器完整安装器。`SKIP_MIGRATE=1` 只适用于确认没有新迁移的代码更新。
 
 ## 7. 备份、回滚和升级门禁
 
 迁移前保存直连 PostgreSQL 的完整 dump、已部署代码/补丁及 SHA、前端构建、安装标记、`.env` 和 profile 目录。备份含账号、模型和渠道凭据，应存放于受控位置。
 
-代码回滚与数据库恢复分开处理。脚本自动回滚不等于恢复数据库；新 schema 与旧代码不兼容时，停服务，在独立库验证备份恢复后切换。部分迁移删表或修改数据，不把 `alembic downgrade` 作为通用恢复方式。恢复后重新验收实际业务。
+代码回滚与数据库恢复分开处理。v1.0.4 上线后再回滚到 v0.21.6 时，回滚前产生的新会话只在 profile schema 中，旧代码读不到；旧表保持只读，旧会话不受影响。脚本自动回滚不等于恢复数据库；新 schema 与旧代码不兼容时，停服务，在独立库验证备份恢复后切换。部分迁移删表或修改数据，不把 `alembic downgrade` 作为通用恢复方式。恢复后重新验收实际业务。
 
 Hermes 升级先在独立检出验证候选正式 tag 和 7 份补丁顺序重放，再运行 `scripts/upgrade-acceptance.sh`、云端回归、独立真实 PG 回归和受影响的上游测试；上游测试按 `hermes/tests/AGENTS.md` 使用 `scripts/run_tests.sh` 的逐文件隔离 runner。更换 pin 时同步补丁、迁移、部署脚本的版本校验和安装标记，不直接运行 `git submodule update --remote`。
 

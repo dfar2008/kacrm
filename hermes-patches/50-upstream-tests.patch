@@ -1,3 +1,19 @@
+diff --git a/tests/agent/test_oneshot_footprint.py b/tests/agent/test_oneshot_footprint.py
+index d0e44e984f..d53ce301bb 100644
+--- a/tests/agent/test_oneshot_footprint.py
++++ b/tests/agent/test_oneshot_footprint.py
+@@ -27,8 +27,9 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
+     stays. The interactive prompt for the same skills dir is the control."""
+     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
+     assert "demo-skill" in prompt and "skill_view" in prompt
+-    assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
+-    assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
++    # KaCRM words the coaching "offer to save the approach as a skill" (patch 30).
++    assert "skill_manage" not in prompt and "offer to save" not in prompt
++    assert "skill_manage" in interactive_prompt and "offer to save" in interactive_prompt
+ 
+ 
+ def _skills_dir(tmp_path):
 diff --git a/tests/agent/test_prompt_builder.py b/tests/agent/test_prompt_builder.py
 index ad3ec3bb43..a6a4d1dec7 100644
 --- a/tests/agent/test_prompt_builder.py
@@ -446,6 +462,27 @@ index d0e5708da8..bbf707f6c1 100644
      def test_live_adapter_sends_media_as_attachments(self, tmp_path, monkeypatch):
          """When a live adapter is available, MEDIA files should be sent as native
          platform attachments (e.g., Discord voice, Telegram audio) rather than
+diff --git a/tests/gateway/test_adapter_authz_secret_scope.py b/tests/gateway/test_adapter_authz_secret_scope.py
+index 557fe7e961..6cdc52ecd6 100644
+--- a/tests/gateway/test_adapter_authz_secret_scope.py
++++ b/tests/gateway/test_adapter_authz_secret_scope.py
+@@ -84,10 +84,14 @@ _GATES = [
+      lambda: __import__("plugins.platforms.email.adapter", fromlist=["EmailAdapter"]).EmailAdapter._allow_all_senders(),
+      False, True),
+     ("email.allowlist", {"EMAIL_ALLOWED_USERS": "bot2-admin@example.org"},
+-     lambda: _email()._sender_accepted("bot2-admin@example.org", {"sender_authenticated": True}),
++     # KaCRM: with no allowlist in scope, email is open customer intake (_sender_accepted is True either way),
++     # so probe whether the scope's allowlist is in effect: it makes a listed sender need authentication.
++     lambda: _email()._sender_policy("bot2-admin@example.org")[1],
+      False, True),
+     ("email.gateway_allowlist", {"GATEWAY_ALLOWED_USERS": "bot2-admin@example.org"},
+-     lambda: _email()._sender_accepted("bot2-admin@example.org", {"sender_authenticated": True}),
++     # KaCRM: with no allowlist in scope, email is open customer intake (_sender_accepted is True either way),
++     # so probe whether the scope's allowlist is in effect: it makes a listed sender need authentication.
++     lambda: _email()._sender_policy("bot2-admin@example.org")[1],
+      False, True),
+     ("whatsapp.open_dm", {"GATEWAY_ALLOW_ALL_USERS": "true"},
+      lambda: __import__("gateway.platforms.whatsapp_common", fromlist=["WhatsAppBehaviorMixin"]).WhatsAppBehaviorMixin._open_dm_opted_in(_whatsapp()),
 diff --git a/tests/gateway/test_api_server_reasoning_stream.py b/tests/gateway/test_api_server_reasoning_stream.py
 index 7cc3e68c0e..c8d36893e5 100644
 --- a/tests/gateway/test_api_server_reasoning_stream.py
@@ -511,6 +548,34 @@ index df879844c1..3fa3f59f14 100644
 +        agent_cls.assert_called_once()
 +        assert agent_cls.call_args.kwargs["enabled_toolsets"] == ["crm", "terminal", "web"]
 +        assert agent_cls.call_args.kwargs["platform"] == "api_server"
+diff --git a/tests/gateway/test_api_terminal_http.py b/tests/gateway/test_api_terminal_http.py
+index 1fd1766578..eea18d06cc 100644
+--- a/tests/gateway/test_api_terminal_http.py
++++ b/tests/gateway/test_api_terminal_http.py
+@@ -60,6 +60,7 @@ async def test_chat_budget_exhausted_turn_is_length_not_cancelled(stream, result
+             if stream:
+                 chunks = [json.loads(line[6:]) for line in (await response.text()).splitlines()
+                           if line.startswith('data: {')]
++                chunks = [c for c in chunks if 'choices' in c]  # KaCRM's named hermes.* SSE events
+                 final = chunks[-1]
+                 content = ''.join(c['choices'][0]['delta'].get('content') or '' for c in chunks)
+             else:
+diff --git a/tests/gateway/test_chat_completions_final_fallback.py b/tests/gateway/test_chat_completions_final_fallback.py
+index 698831f512..0199ae0ac5 100644
+--- a/tests/gateway/test_chat_completions_final_fallback.py
++++ b/tests/gateway/test_chat_completions_final_fallback.py
+@@ -37,7 +37,10 @@ def _run_stream(queued, final_response):
+     for frame in written:
+         for line in frame.decode().splitlines():
+             if line.startswith("data: {"):
+-                delta = json.loads(line[6:])["choices"][0]["delta"]
++                chunk = json.loads(line[6:])
++                if "choices" not in chunk:  # KaCRM's named hermes.* SSE events (turn timing, reasoning)
++                    continue
++                delta = chunk["choices"][0]["delta"]
+                 if delta.get("content"):
+                     contents.append(delta["content"])
+     return contents
 diff --git a/tests/gateway/test_clarify_card_retire_on_timeout.py b/tests/gateway/test_clarify_card_retire_on_timeout.py
 index 69bafdeb2c..9b68a3c226 100644
 --- a/tests/gateway/test_clarify_card_retire_on_timeout.py
@@ -983,6 +1048,20 @@ index 3fcab3b44c..f1b0b8463f 100644
  
  # =========================================================================
  # Agent-facing surface: per-job model pins are user-owned
+diff --git a/tests/tools/test_web_keyless_fallback.py b/tests/tools/test_web_keyless_fallback.py
+index 0bdd90f074..1194dc151d 100644
+--- a/tests/tools/test_web_keyless_fallback.py
++++ b/tests/tools/test_web_keyless_fallback.py
+@@ -439,7 +439,8 @@ class TestResolutionOrder:
+         )
+         monkeypatch.setattr(web_tools, "_list_registered_web_providers", list)
+         monkeypatch.setattr(registry, "_keyless_tier_enabled", lambda: False)
+-        assert web_tools._get_backend() == "firecrawl"  # legacy sentinel
++        # KaCRM (patch 30): a never-configured install falls back to Baidu, not the firecrawl sentinel.
++        assert web_tools._get_backend() == "baidu"
+ 
+     def test_check_web_api_key_true_on_keyless_install(self, fresh_registry, monkeypatch):
+         monkeypatch.setattr(registry, "_read_config_key", lambda *p: None)
 diff --git a/tests/tools/test_web_providers.py b/tests/tools/test_web_providers.py
 index 9bf8a48d1b..d933f293b8 100644
 --- a/tests/tools/test_web_providers.py
@@ -1130,3 +1209,17 @@ index 8940f1aa85..0cfef68498 100644
      finally:
          with registry._lock:
              registry._providers.clear()
+diff --git a/tests/tools/test_web_tools_tavily.py b/tests/tools/test_web_tools_tavily.py
+index e9ce81bbcf..e866ac65b3 100644
+--- a/tests/tools/test_web_tools_tavily.py
++++ b/tests/tools/test_web_tools_tavily.py
+@@ -249,7 +249,8 @@ class TestTavilyAvailability:
+              patch("tools.web_tools._list_registered_web_providers", return_value=[]), \
+              patch("agent.web_search_registry._keyless_tier_enabled", return_value=False):
+             os.environ.pop("TAVILY_API_KEY", None)
+-            assert _get_backend() == "firecrawl"
++            # KaCRM (patch 30): the zero-credential fallback is Baidu, not the firecrawl sentinel.
++            assert _get_backend() == "baidu"
+ 
+     def test_explicit_search_backend_tavily_without_key(self):
+         """web.search_backend=tavily sticks even with no TAVILY_API_KEY."""

@@ -263,35 +263,10 @@ index 120e500a70..0985273237 100644
      snapshot = _load_skills_snapshot(skills_dir, manifest)
      app_gated = snapshot is not None and any(
 diff --git a/agent/session_persistence.py b/agent/session_persistence.py
-index 161bde7686..d42c2893d8 100644
+index 161bde7686..713f90b6d5 100644
 --- a/agent/session_persistence.py
 +++ b/agent/session_persistence.py
-@@ -197,6 +197,15 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
-         and sanitize_context(content).strip() != content.strip()
-     ):
-         api_content = content
-+    duration_ms = msg.get("duration_ms")
-+    if duration_ms is None and role == "assistant":
-+        duration_ms = msg.get("_gen_ms")
-+        if duration_ms is None:
-+            duration_ms = getattr(agent, "_last_api_duration_ms", None)
-+    elif duration_ms is None and role == "tool":
-+        durations = getattr(agent, "_tool_durations", None)
-+        duration = durations.get(msg.get("tool_call_id")) if isinstance(durations, dict) else None
-+        duration_ms = int(duration * 1000) if duration is not None else None
-     # Key order is the divert-JSONL wire order (divert_session_transcript_jsonl).
-     row = {
-         "role": role, "content": _durable_content(content),
-@@ -210,7 +219,7 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
-         "display_kind": _summary_display_kind(msg), "display_metadata": msg.get("display_metadata"),
-         # Load-bearing for restart drain-window recovery dedup.
-         "platform_message_id": msg.get("platform_message_id") or msg.get("message_id"),
--        "observed": bool(msg.get("observed")),
-+        "observed": bool(msg.get("observed")), "duration_ms": duration_ms,
-     }
-     if isinstance(msg.get("_row_id"), int):
-         row["_row_id"] = msg["_row_id"]
-@@ -484,7 +493,7 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
+@@ -484,7 +484,7 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
          if adoption_budget > 0 and _db_flush_adopt_compression_tip(agent):
              return "adopted"
          agent._compression_adoption_failed = True  # lets the turn explanation name rotation, not full-disk advice
@@ -518,10 +493,10 @@ index 9db610275b..2625195a62 100644
  
  
 diff --git a/agent/turn_truncation.py b/agent/turn_truncation.py
-index c9e4065e17..ccc60dffb0 100644
+index c9e4065e17..d4e9f1a6ee 100644
 --- a/agent/turn_truncation.py
 +++ b/agent/turn_truncation.py
-@@ -842,3 +842,36 @@ def handle_content_policy_refusal(
+@@ -842,3 +842,42 @@ def handle_content_policy_refusal(
          error_detail=_refusal_text or "model declined (content_filter)",
          boundary_row_id=_boundary_row_id,
      ), active_system_prompt)
@@ -533,13 +508,19 @@ index c9e4065e17..ccc60dffb0 100644
 +            or getattr(agent, "_dangling_stop_retries", 0) >= 2
 +            or getattr(agent, "_interrupt_requested", False)):
 +        return False
-+    transport = agent._get_transport()
-+    normalized = (transport.normalize_response(response, strip_tool_prefix=agent._is_anthropic_oauth)
-+                  if agent.api_mode == "anthropic_messages" else transport.normalize_response(response))
-+    content = getattr(normalized, "content", None)
-+    if not isinstance(content, str) or getattr(normalized, "tool_calls", None):
++    # A best-effort probe: it runs inside the API-call stage, so any error here would be retried as an API
++    # failure and mask a deterministic local bug (#66267). Skip the continuation instead; the normal path
++    # handles the response.
++    try:
++        transport = agent._get_transport()
++        normalized = (transport.normalize_response(response, strip_tool_prefix=agent._is_anthropic_oauth)
++                      if agent.api_mode == "anthropic_messages" else transport.normalize_response(response))
++        content = getattr(normalized, "content", None)
++        if not isinstance(content, str) or getattr(normalized, "tool_calls", None):
++            return False
++        text = agent._strip_think_blocks(content).rstrip()
++    except Exception:  # noqa: BLE001
 +        return False
-+    text = agent._strip_think_blocks(content).rstrip()
 +    if not text or not text.endswith(("：", ":", "——", "—")):
 +        return False
 +    agent._dangling_stop_retries = getattr(agent, "_dangling_stop_retries", 0) + 1

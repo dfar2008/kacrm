@@ -129,6 +129,6 @@ if (( fail_count == 0 )); then
     exit 0
 else
     echo "==> $fail_count patch(es) conflict against $desc"
-    echo "    full runbook needed: docs/2026-10-12-hermes-v0.21.6-upgrade.md"
+    echo "    full runbook needed: hermes-patches/README.md (Upgrading hermes)"
     exit 1
 fi

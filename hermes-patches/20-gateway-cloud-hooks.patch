@@ -492,14 +492,15 @@ index 1e6497a2b0..15d59c72f8 100644
          if prepared is None:
              logger.debug(
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index 082cdf306f..5b1a7b219a 100644
+index 082cdf306f..dd7c6dad84 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
-@@ -633,6 +633,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -633,6 +633,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
          agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
              self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
          agent.reasoning_callback = None  # per turn: a reused agent never keeps an earlier API turn's sink
-+        consumer = ctx.stream_consumer_holder[0]
++        holder = getattr(ctx, "stream_consumer_holder", None)  # a minimal turn context may not carry one
++        consumer = holder[0] if holder else None
 +        if consumer is not None:  # KaCRM live reasoning preview (StreamConsumerConfig.reasoning_preview)
 +            def on_reasoning(text, _consumer=consumer):
 +                if ctx._run_still_current():
@@ -508,7 +509,7 @@ index 082cdf306f..5b1a7b219a 100644
          if self._approval_owner is not None:
              from gateway.session_api_turn import api_execution, wire_api_observers
              if api_execution.get() is not None:
-@@ -685,6 +691,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -685,6 +692,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
              agent.tool_complete_callback = None
              # Keep diagnostic observers installed; concrete sinks veto display.
              agent.stream_delta_callback = None
