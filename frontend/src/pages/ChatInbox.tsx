@@ -377,8 +377,8 @@ interface Segment {
 interface TurnMeta {
   total_ms: number;
   queued_ms?: number | null;
-  api_calls: number;
-  tool_count: number;
+  api_calls: number | null;
+  tool_count: number | null;
 }
 interface Msg {
   role: "user" | "assistant";
@@ -1342,7 +1342,9 @@ function MessageBubble(
             共用时 {formatDuration(msg.turnMeta.total_ms)}
             <span className={genMs > 15000 ? "gen-duration gen-duration-slow" : ""}> · 生成 {formatDuration(genMs)}</span>
             {toolsMs >= 50 && <> · 工具 {formatDuration(toolsMs)}</>}
-            {" · "}{msg.turnMeta.api_calls} 次调用
+            {/* The live hermes.turn.done event has no counts when the turn ran under the gateway's session
+                authority (the persisted turn_meta, read on reload, does). */}
+            {typeof msg.turnMeta.api_calls === "number" && <>{" · "}{msg.turnMeta.api_calls} 次调用</>}
           </div>
         );
       })()}
