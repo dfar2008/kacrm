@@ -1,0 +1,97 @@
+name: CI
+# Gate for pull requests and main. scripts/deploy-to-server.sh refuses to deploy
+# a commit whose CI run has not passed.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  backend:
+    name: Backend (Hermes overlay + cloud contracts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: kacrm
+          POSTGRES_PASSWORD: kacrm
+          POSTGRES_DB: kacrm_pgtest
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U kacrm -d kacrm_pgtest"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - name: Apply hermes-patches to the pinned Hermes
+        run: |
+          for patch in hermes-patches/*.patch; do
+            git -C hermes apply --whitespace=nowarn "$PWD/$patch"
+          done
+          # A second pass must be a no-op (the cloud patcher relies on it).
+          for patch in hermes-patches/*.patch; do
+            git -C hermes apply --check --reverse "$PWD/$patch"
+          done
+      - name: Install (the shared Python 3.11 venv the deployment uses)
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -q 'setuptools==83.0.0' wheel
+          .venv/bin/pip install -q -e '.[dev]'
+          .venv/bin/pip install -q --no-deps -e ./hermes
+          # Hermes gates its own pins on Python 3.14; the deployment installs these explicitly
+          # (deploy/container/kacrm-agent-requirements.txt, scripts/deploy-to-server.sh RUNTIME_DEPS).
+          .venv/bin/pip install -q -r deploy/container/kacrm-agent-requirements.txt
+          .venv/bin/pip install -q truststore==0.10.5 snowballstemmer==3.1.1 tomli-w==1.2.0 \
+            'nemo-relay>=0.11,<0.12' lark-oapi==1.7.5 dingtalk-stream==0.24.3 \
+            alibabacloud-dingtalk==2.2.65
+      - name: Shell scripts parse
+        run: for f in scripts/*.sh; do bash -n "$f"; done
+      - name: Upgrade-acceptance gate
+        run: ./scripts/upgrade-acceptance.sh
+      - name: Postgres agent store (real PostgreSQL)
+        env:
+          KACRM_STATE_TEST_DATABASE_URL: postgresql://kacrm:kacrm@localhost:5432/kacrm_pgtest
+          PYTHONPATH: ${{ github.workspace }}/hermes:${{ github.workspace }}
+        run: .venv/bin/python -m pytest tests/persistence_pg -q -p no:cacheprovider
+
+  frontend:
+    name: Frontend (typecheck + build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Add Rollup's Linux binary (the lockfile was generated on macOS)
+        # Same workaround as the Dockerfile: install exactly the locked Rollup version's native package.
+        run: |
+          pkg="@rollup/rollup-linux-$(node -p 'process.arch')-gnu"
+          version="$(node -p 'require("./node_modules/rollup/package.json").version')"
+          archive="$(npm pack "$pkg@$version" --pack-destination "$RUNNER_TEMP" --silent)"
+          mkdir -p "node_modules/$pkg"
+          tar -xzf "$RUNNER_TEMP/$archive" --strip-components=1 -C "node_modules/$pkg"
+      - run: npm run build
