@@ -244,7 +244,7 @@ function extractLegacyAssistantOutput(raw: string): string | null {
 
 /** Turn historical message list into the `{role, segments}` shape live
  * streaming builds. See git history for the full decomposition commentary. */
-function normaliseHistory(rows: any[]): Msg[] {
+export function normaliseHistory(rows: any[]): Msg[] {
   const out: Msg[] = [];
   let toolSeq = 0;
   const toolCallIndex = new Map<string, { host: Msg; segIdx: number }>();
@@ -259,6 +259,19 @@ function normaliseHistory(rows: any[]): Msg[] {
     if (typeof a === "string") { try { return JSON.parse(a); } catch { return a; } }
     return a;
   };
+  // Hermes 1.0 calls deferred tools (most CRM tools among them) through the ``tool_call``
+  // bridge: the stored call is ``tool_call({calls: [{name, arguments}]})`` while the live
+  // stream reports the inner tool. Show the inner tool(s) in history too, as Hermes' own
+  // tool_labels does, so labels and CRM result cards match what the live view showed.
+  const unwrapBridgeCall = (name: string, args: any): { name: string; input: any } => {
+    if (name !== "tool_call" || !args || !Array.isArray(args.calls) || args.calls.length === 0) {
+      return { name, input: args };
+    }
+    const calls = args.calls.filter((c: any) => c && typeof c.name === "string");
+    if (calls.length === 0) return { name, input: args };
+    if (calls.length === 1) return { name: calls[0].name, input: parseArgs(calls[0].arguments) };
+    return { name: calls.map((c: any) => c.name).join(" + "), input: calls };
+  };
 
   for (const m of rows) {
     if (!m || m.role === "session_meta") continue;
@@ -269,6 +282,10 @@ function normaliseHistory(rows: any[]): Msg[] {
       if (ref) {
         const seg = ref.host.segments[ref.segIdx];
         if (seg && seg.kind === "tool" && seg.tool) {
+          // The result row names the tool that actually ran (the bridge's inner tool).
+          if ((seg.tool.tool === "tool_call" || seg.tool.tool === "tool") && typeof m.tool_name === "string" && m.tool_name) {
+            seg.tool.tool = m.tool_name;
+          }
           seg.tool.output = output;
           seg.tool.status = "done";
           seg.tool.durationMs = m.duration_ms ?? null;
@@ -341,13 +358,14 @@ function normaliseHistory(rows: any[]): Msg[] {
       for (const tc of m.tool_calls) {
         if (!tc) continue;
         const id = tc.id || tc.call_id || `hist-${toolSeq++}`;
-        const name = tc.function?.name || tc.name || "tool";
-        const args = parseArgs(tc.function?.arguments ?? tc.arguments ?? tc.input);
+        const rawName = tc.function?.name || tc.name || "tool";
+        const { name, input } = unwrapBridgeCall(
+          rawName, parseArgs(tc.function?.arguments ?? tc.arguments ?? tc.input));
         const segIdx = msg.segments.length;
         msg.segments.push({
           kind: "tool",
           tool: {
-            id, tool: name, status: "done", input: args,
+            id, tool: name, status: "done", input,
           },
         });
         toolCallIndex.set(id, { host: msg, segIdx });
