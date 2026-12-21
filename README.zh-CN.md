@@ -4,6 +4,8 @@
 
 <h1 align="center">KaCRM</h1>
 
+<p align="center"><a href="https://github.com/dfar2008/kacrm/actions/workflows/ci.yml"><img src="https://github.com/dfar2008/kacrm/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a></p>
+
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
 **把客户管理、团队协作与 AI Agent 放在同一个工作空间。**
@@ -71,10 +73,10 @@ CRM 首页集中展示销售进展、优先跟进事项和 AI 动作；客户详
 | --- | --- |
 | 客户与销售管理 | 管理线索、客户、联系人、商机、产品、报价和订单，查看关联记录与互动历史。 |
 | 可配置业务界面 | 自定义字段、筛选条件、显示列与视图，使用列表、看板、日历等方式组织记录。 |
-| AI Agent 工作空间 | 管理 Agent 的模型、渠道、技能、工作区与定时任务，支持 Web 对话与历史会话。 |
+| AI Agent 工作空间 | 管理 Agent 的模型、渠道、技能、工作区与定时任务，支持 Web 对话与历史会话。助手能自己拆解多步任务、调用 CRM 工具、读懂图片和表格，每一次工具调用都实时显示。 |
 | 模型接入 | 配置多个模型提供商、兼容 API 和本地模型，设置默认模型、辅助模型及多模型协作。 |
-| 消息渠道 | 提供飞书、钉钉、企业微信等渠道接入配置；具体能力取决于渠道凭据及运行依赖。 |
-| 团队权限与审批 | 管理用户、角色、部门、数据访问范围、审批流程与操作审计。 |
+| 消息渠道 | 以渠道插件接入飞书、个人微信、钉钉、企业微信；具体能力取决于渠道凭据及运行依赖。 |
+| 团队权限与审批 | 管理用户、角色、部门、数据访问范围、审批流程与操作审计。助手要执行需审批的命令或脚本时，网页对话会弹出审批卡片，由你选择允许一次、本会话允许或拒绝。 |
 | 工作流与异步任务 | 配置业务工作流，使用 Celery worker 与 beat 执行异步处理和周期任务。 |
 | 记忆与数据分析 | 查看记忆与实体关联，结合业务仪表盘、使用统计和审计信息分析工作情况。 |
 | 中英文界面 | 提供中文与英文界面及主题设置。 |
@@ -214,6 +216,8 @@ kacrm/
 ├── hermes_cloud/   # API、业务服务与云端集成
 ├── hermes/         # 固定版本的上游 Agent 子模块
 ├── hermes-patches/ # CRM 扩展与上游兼容补丁
+├── hermes-plugins/ # 固定版本的渠道插件（飞书、个人微信、钉钉、企业微信）
+├── hermes-plugin-patches/ # KaCRM 对渠道插件的改动
 ├── alembic/        # 数据库迁移
 ├── tests/          # 业务与集成测试
 ├── scripts/        # 开发、验证和运维脚本
@@ -238,6 +242,8 @@ npm run build
 ```
 
 真实 PostgreSQL 测试须使用独立测试库并设置 `HERMES_TESTS_REAL_PG=1`。仓库仍有部分历史测试需要与当前 schema 和已移除功能同步，测试命令不代表全套回归已通过。可使用 `make test-backend`、`make test-frontend`、`make lint` 和 `make build-frontend` 执行对应检查；`make ci` 串联测试、配置检查和前端构建，并保留失败退出状态。
+
+GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在每个 PR 和 `main` 上运行：后端任务在固定版本的 Hermes 上重放补丁，运行 `scripts/upgrade-acceptance.sh` 和 PostgreSQL 会话存储测试；前端任务做类型检查和构建。`main` 开启了分支保护，改动须经 PR 合并且两项检查通过；`scripts/deploy-to-server.sh --apply` 只部署 CI 已通过的 `main` 提交。
 
 修改 Hermes 扩展时，将对应改动同步到 `hermes-patches/`，使新检出和后续升级能够重放。脚本的用途与执行条件见 [脚本说明](scripts/README.md)。
 
