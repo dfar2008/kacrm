@@ -4,6 +4,8 @@
 
 <h1 align="center">KaCRM</h1>
 
+<p align="center"><a href="https://github.com/dfar2008/kacrm/actions/workflows/ci.yml"><img src="https://github.com/dfar2008/kacrm/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a></p>
+
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 **Customer management, team collaboration, and AI agents in one workspace.**
@@ -71,10 +73,10 @@ Sales work spans customer profiles, business documents, conversation history, an
 | --- | --- |
 | Customer and sales management | Leads, accounts, contacts, opportunities, products, quotes, and orders, with related records and interaction history. |
 | Configurable business views | Custom fields, filters, display columns, and views, including lists, kanban boards, and calendars. |
-| AI agent workspace | Model, channel, skill, workspace, and scheduled-task settings, with web chat and conversation history. |
+| AI agent workspace | Model, channel, skill, workspace, and scheduled-task settings, with web chat and conversation history. The agent plans multi-step work, calls CRM tools on its own, reads images and spreadsheets, and shows each tool call as it runs. |
 | Model integrations | Multiple providers, compatible APIs, and local models, with default and auxiliary models and multi-model collaboration. |
-| Messaging channels | Configuration for platforms such as Feishu/Lark, DingTalk, and WeCom. Capabilities depend on platform credentials and runtime dependencies. |
-| Permissions and approvals | Users, roles, departments, data access scopes, approval flows, and operation auditing. |
+| Messaging channels | Feishu/Lark, Weixin, DingTalk, and WeCom, as channel plugins. Capabilities depend on platform credentials and runtime dependencies. |
+| Permissions and approvals | Users, roles, departments, data access scopes, approval flows, and operation auditing. When the agent wants to run a command or script that needs approval, web chat shows an approval card and waits for you to allow it once, for the session, or deny it. |
 | Workflows and background jobs | Business workflows, asynchronous processing, and periodic jobs using Celery workers and beat. |
 | Memory and analytics | Memory and entity relationships, business dashboards, usage statistics, and audit information. |
 | Chinese and English UI | Interface language and theme settings. |
@@ -214,6 +216,8 @@ kacrm/
 ├── hermes_cloud/   # APIs, business services, and cloud integration
 ├── hermes/         # Pinned upstream agent submodule
 ├── hermes-patches/ # CRM extensions and upstream compatibility patches
+├── hermes-plugins/ # Pinned channel plugins (Feishu, Weixin, DingTalk, WeCom)
+├── hermes-plugin-patches/ # KaCRM changes to the channel plugins
 ├── alembic/        # Database migrations
 ├── tests/          # Business and integration tests
 ├── scripts/        # Development, verification, and operations scripts
@@ -238,6 +242,8 @@ npm run build
 ```
 
 Real PostgreSQL tests require a separate test database and `HERMES_TESTS_REAL_PG=1`. Some historical tests still need to be aligned with the current schema and removed features; these commands do not imply that the entire regression suite passes. `make test-backend`, `make test-frontend`, `make lint`, and `make build-frontend` provide the corresponding development checks. `make ci` runs tests, configuration checks, and the frontend build, and propagates failures.
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: the backend job replays the patches on the pinned Hermes and runs `scripts/upgrade-acceptance.sh` and the PostgreSQL agent-store tests; the frontend job typechecks and builds. `main` is protected: changes land through a pull request with both checks green, and `scripts/deploy-to-server.sh --apply` deploys only a `main` commit whose CI passed.
 
 Capture Hermes extension changes in `hermes-patches/` so they can be replayed on fresh checkouts and future upgrades. See the [Script Reference](scripts/README.en.md) for script purposes and execution requirements.
 
