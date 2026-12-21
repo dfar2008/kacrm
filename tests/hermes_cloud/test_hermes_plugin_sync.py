@@ -102,3 +102,32 @@ def test_vendored_pins_match_tree_hashes():
         if result.returncode != 0:
             pytest.skip("vendored plugins not committed yet")
         assert result.stdout.strip() == plugin.tree, plugin.name
+
+
+def test_plugin_patches_apply_to_the_deployed_tree_without_tests(tmp_path):
+    """scripts/deploy-to-server.sh ships hermes-plugins/ without each plugin's tests/ directory.
+    A patch that touches tests/ fails to apply there, the install is only logged, and every profile
+    keeps running the previous plugin (this happened with a Weixin fix). Patches stay runtime-only."""
+    import shutil
+    import subprocess
+
+    from hermes_cloud.app.hermes_plugin_sync import pinned_plugins
+
+    for plugin in pinned_plugins():
+        work = tmp_path / plugin.name
+        shutil.copytree(plugin.source_dir, work, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        for patch in plugin.patches():
+            result = subprocess.run(["git", "apply", "--check", "--whitespace=nowarn", str(patch)],
+                                    cwd=work, capture_output=True, text=True)
+            assert result.returncode == 0, f"{plugin.name}/{patch.name}: {result.stderr.strip()}"
+
+
+def test_stale_installs_reports_homes_running_an_older_plugin(tmp_path):
+    from hermes_cloud.app.hermes_plugin_sync import STAMP_NAME, install_plugin, pinned_plugins, stale_installs
+
+    plugin = next(p for p in pinned_plugins() if p.name == "weixin")
+    fresh, old = tmp_path / "fresh", tmp_path / "old"
+    install_plugin(plugin, fresh)
+    install_plugin(plugin, old)
+    (old / "plugins" / "weixin" / STAMP_NAME).write_text("an-older-stamp", encoding="utf-8")
+    assert stale_installs([fresh, old, tmp_path / "no-channels"], [plugin]) == [str(old / "plugins" / "weixin")]
