@@ -359,8 +359,17 @@ REMOTE
 verify="$(cat "$_vtmp")"; rm -f "$_vtmp"
 say "  $verify"
 pycount="$($SSH "$SSH_HOST" "find $REMOTE/hermes_cloud -name '*.py' | wc -l | tr -d ' '" || true)"
+# Channel plugins: a patch that fails to apply is only logged by the cloud, and the profile keeps
+# running the previous plugin. Compare every installed plugin's stamp with the shipped one.
+plugin_check="$($SSH "$SSH_HOST" "cd '$REMOTE' && root=\$(grep -m1 '^HERMES_HOME_ROOT=' .env | cut -d= -f2-); \
+    PYTHONPATH=\$PWD .venv/bin/python -m hermes_cloud.app.hermes_plugin_sync \"\${root:-\$HOME/.hermes}\" 2>&1 | tail -8" || true)"
 if [[ "$verify" == *"health=200"* && "$verify" == *"crm_records=200"* && "$verify" == *"crm_modules=200"* ]]; then
     say "✅ DEPLOY OK (MODE=$MODE) — CRM verified: $verify"
+    say "   channel plugins: ${plugin_check##*$'\n'}"
+    if [[ "$plugin_check" == *STALE* ]]; then
+        say "   ⚠️  some profiles still run an older channel plugin (install failed; see uvicorn.log):"
+        printf '%s\n' "$plugin_check" | grep STALE | sed 's/^/[deploy]      /'
+    fi
     say "   server hermes_cloud .py count: $pycount  (source mode expects >0; pyc mode expects 0)"
     say "   first deploy of v1.0.4: copy legacy agent sessions into the profile stores once profiles"
     say "   have restarted on persistence.provider=postgres (read-only on the old tables, idempotent):"

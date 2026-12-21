@@ -217,3 +217,29 @@ def import_plugin_module(name: str, submodule: str, home: Path):
             sys.modules.pop(package, None)
             raise
     return importlib.import_module(f"{package}.{submodule}")
+
+
+def stale_installs(homes: Iterable[Path], plugins: Optional[list[PinnedPlugin]] = None) -> list[str]:
+    """``<home>/plugins/<name>`` installs whose stamp differs from the pinned tree + patches, i.e. homes
+    still running an older plugin (an install that failed is only logged). Missing installs are skipped:
+    a home without a channel gets its plugins on its next configure."""
+    stale = []
+    for home in homes:
+        for plugin in plugins if plugins is not None else pinned_plugins():
+            target = Path(home) / "plugins" / plugin.name
+            if target.is_dir() and _read_stamp(target) != plugin.stamp():
+                stale.append(str(target))
+    return stale
+
+
+if __name__ == "__main__":  # deploy check: python -m hermes_cloud.app.hermes_plugin_sync <home-root>
+    import sys
+
+    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ.get("HERMES_HOME_ROOT", "~/.hermes"))
+    root = root.expanduser()
+    homes = [root, *sorted(p for p in (root / "profiles").glob("*") if p.is_dir())]
+    found = stale_installs(homes)
+    for path in found:
+        print(f"STALE {path}")
+    print(f"checked {len(homes)} homes; {len(found)} stale plugin installs")
+    sys.exit(1 if found else 0)
