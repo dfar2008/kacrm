@@ -1,5 +1,5 @@
 diff --git a/adapter.py b/adapter.py
-index 5d0be4d..28f6a7f 100644
+index 5d0be4d..836be3e 100644
 --- a/adapter.py
 +++ b/adapter.py
 @@ -52,6 +52,26 @@ def _extra_or_secret(extra: dict[str, Any], key: str, default: str = "") -> str:
@@ -29,7 +29,17 @@ index 5d0be4d..28f6a7f 100644
  ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
  WEIXIN_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
  ILINK_APP_ID, CHANNEL_VERSION, ILINK_APP_CLIENT_VERSION = "bot", "2.2.0", (2 << 16) | (2 << 8) | 0
-@@ -82,7 +102,8 @@ def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Op
+@@ -61,6 +81,9 @@ EP_GET_BOT_QR, EP_GET_QR_STATUS = "ilink/bot/get_bot_qrcode", "ilink/bot/get_qrc
+ LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000, 15_000, 10_000, 35_000
+ MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
+ SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
++# KaCRM: how long the poll loop waits after an expired login before polling again (the pre-plugin core
++# behaviour); see _poll_loop.
++SESSION_EXPIRED_PAUSE_SECONDS = 600
+ MESSAGE_DEDUP_TTL_SECONDS = 300
+ MEDIA_DOWNLOAD_RETRY_COUNT = 2
+ MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
+@@ -82,7 +105,8 @@ def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Op
      return (ret == RATE_LIMIT_ERRCODE or errcode == RATE_LIMIT_ERRCODE) and (errmsg or "").lower() in {
          "unknown error",
          "prepare failed",
@@ -39,7 +49,7 @@ index 5d0be4d..28f6a7f 100644
  
  
  def _is_session_expired(resp: dict[str, Any], ret: Any, errcode: Any) -> bool:
-@@ -181,6 +202,59 @@ def _read_json(path: Path) -> Any:
+@@ -181,6 +205,59 @@ def _read_json(path: Path) -> Any:
          return None
  
  
@@ -99,7 +109,7 @@ index 5d0be4d..28f6a7f 100644
  def save_weixin_account(hermes_home: str, *, account_id: str, token: str, base_url: str, user_id: str = "") -> None:
      path = _account_dir(hermes_home) / f"{account_id}.json"
      saved_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-@@ -744,6 +818,141 @@ _ITEM_SHAPES: dict[int, tuple[str, Callable[[dict[str, Any]], dict[str, Any]]]]
+@@ -744,6 +821,141 @@ _ITEM_SHAPES: dict[int, tuple[str, Callable[[dict[str, Any]], dict[str, Any]]]]
  }
  
  
@@ -241,7 +251,33 @@ index 5d0be4d..28f6a7f 100644
  def _media_item(item_type: int, **kw: Any) -> dict[str, Any]:
      key, fields = _ITEM_SHAPES[item_type]
      media = {"encrypt_query_param": kw["encrypt_query_param"], "aes_key": kw["aes_key_for_api"], "encrypt_type": 1}
-@@ -1092,6 +1301,37 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+@@ -932,14 +1144,17 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
+                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
+                 if ret not in {0, None} or errcode not in {0, None}:
+                     if _is_session_expired(response, ret, errcode):
+-                        logger.error("[%s] Session expired; marking adapter fatal and stopping poll loop", self.name)
+-                        self._set_fatal_error(
+-                            "weixin_session_expired",
+-                            "Weixin session expired; re-authenticate with QR login",
+-                            retryable=True,
+-                        )
+-                        await self._notify_fatal_error()
+-                        break
++                        # KaCRM: pause and poll again instead of a retryable fatal error. The gateway
++                        # reconnects a retryable fatal adapter with no delay, the reconnect succeeds
++                        # (connect() does not check the session), and the first poll expires again: a
++                        # loop of several reconnects per second for as long as the login stays expired.
++                        # Re-scanning the QR code rewrites the profile's credentials and the gateway
++                        # rebuilds this adapter; the cloud's channel probe reports the expired login.
++                        logger.error("[%s] Session expired; pausing for %d minutes (re-scan the QR code to "
++                                     "log in again)", self.name, SESSION_EXPIRED_PAUSE_SECONDS // 60)
++                        await asyncio.sleep(SESSION_EXPIRED_PAUSE_SECONDS)
++                        consecutive_failures = 0
++                        continue
+                     consecutive_failures += 1
+                     logger.warning("[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)", self.name, ret, errcode,
+                                    response.get("errmsg", ""), consecutive_failures, MAX_CONSECUTIVE_FAILURES)
+@@ -1092,6 +1307,37 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
              source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
              media_types=media_types, timestamp=datetime.now(), **voice_kwargs)
          logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
@@ -279,3 +315,63 @@ index 5d0be4d..28f6a7f 100644
          if event.message_type == MessageType.TEXT:
              self._enqueue_text_event(event)
          else:
+diff --git a/tests/test_weixin_session_expired.py b/tests/test_weixin_session_expired.py
+index e9762c8..fa03244 100644
+--- a/tests/test_weixin_session_expired.py
++++ b/tests/test_weixin_session_expired.py
+@@ -1,23 +1,33 @@
+-"""Tests that Weixin _poll_loop marks the adapter fatal when the session expires."""
++"""Tests that Weixin _poll_loop pauses on an expired session instead of failing fatally.
++
++KaCRM: a retryable fatal error made the gateway reconnect with no delay, and the
++first poll expired again (a reconnect storm). The loop now pauses for
++SESSION_EXPIRED_PAUSE_SECONDS and polls again; see adapter._poll_loop.
++"""
+ from unittest.mock import AsyncMock
+ 
+ import pytest
+ 
+ from gateway.config import PlatformConfig
+ from weixin_plugin import adapter as wx_adapter
+-from weixin_plugin.adapter import SESSION_EXPIRED_ERRCODE, WeixinAdapter
++from weixin_plugin.adapter import SESSION_EXPIRED_ERRCODE, SESSION_EXPIRED_PAUSE_SECONDS, WeixinAdapter
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_poll_loop_marks_fatal_on_session_expired(tmp_path, monkeypatch):
++async def test_poll_loop_pauses_on_session_expired(tmp_path, monkeypatch):
+     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+-    monkeypatch.setattr(
+-        wx_adapter,
+-        "_get_updates",
+-        AsyncMock(return_value={"ret": SESSION_EXPIRED_ERRCODE, "errmsg": "session expired"}),
+-    )
+-
+     adapter = WeixinAdapter(PlatformConfig(enabled=True, extra={"token": "tok"}))
++    calls = []
++
++    async def get_updates(*args, **kwargs):
++        calls.append(1)
++        if len(calls) >= 2:
++            adapter._running = False
++        return {"ret": SESSION_EXPIRED_ERRCODE, "errmsg": "session expired"}
++
++    sleep = AsyncMock()
++    monkeypatch.setattr(wx_adapter, "_get_updates", get_updates)
++    monkeypatch.setattr(wx_adapter.asyncio, "sleep", sleep)
+     adapter._running = True
+     adapter._poll_session = object()
+     fatal_calls = []
+@@ -25,8 +35,7 @@ async def test_poll_loop_marks_fatal_on_session_expired(tmp_path, monkeypatch):
+ 
+     await adapter._poll_loop()
+ 
+-    assert adapter._running is False
+-    assert adapter.has_fatal_error is True
+-    assert adapter.fatal_error_code == "weixin_session_expired"
+-    assert adapter.fatal_error_retryable is True
+-    assert fatal_calls == ["weixin_session_expired"]
++    assert len(calls) == 2
++    sleep.assert_any_await(SESSION_EXPIRED_PAUSE_SECONDS)
++    assert adapter.has_fatal_error is False
++    assert fatal_calls == []
